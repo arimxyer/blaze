@@ -10,7 +10,6 @@ fn expectSysrootConsumer(crate_name: []const u8, src: []const u8, comptime consu
     const typeck = @import("../sema/typeck.zig");
     const lower = @import("../sema/lower.zig");
     const opt = @import("../ir/opt.zig");
-    const aarch64 = @import("../codegen/aarch64.zig");
     const jit = @import("../codegen/jit.zig");
 
     var ws = try Workspace.loadFromSourceWithOptions(gpa, io, crate_name, src, .{});
@@ -42,7 +41,7 @@ fn expectSysrootConsumer(crate_name: []const u8, src: []const u8, comptime consu
 
     _ = try opt.optimizeModule(gpa, &lowered.module);
     try opt.validateModule(gpa, &lowered.module);
-    var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
+    var compiled = try jit.HostBackend.compileModule(gpa, &lowered.module, .native);
     defer compiled.deinit(gpa);
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();

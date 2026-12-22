@@ -613,7 +613,8 @@ fn publish(m: *ssa.Module) !JitArena {
 
 test "x86 live Linux runtime maps zeroed writable pages and releases them" {
     if (comptime !live_x86 or @import("builtin").os.tag != .linux) return error.SkipZigTest;
-    const runtime = @import("../sema/runtime_helpers/common.zig");
+    const runtime = @import("../sema/runtime_helpers.zig");
+    const abi: runtime.FileAbi = .linux_x86_64;
     var m: ssa.Module = .{};
     defer m.deinit(a);
     var map = try builder("map");
@@ -631,7 +632,7 @@ test "x86 live Linux runtime maps zeroed writable pages and releases them" {
     var unmap = try builder("unmap");
     defer unmap.deinit();
     const size = 4096;
-    try unmap.ret(try unmap.syscall(runtime.DARWIN_SYS_MUNMAP, &.{ try unmap.param(0), try unmap.constU64(size) }));
+    try unmap.ret(try unmap.syscall(abi.nr(.munmap, runtime.DARWIN_SYS_MUNMAP), &.{ try unmap.param(0), try unmap.constU64(size) }));
     const release = try m.addFunction(a, try unmap.finish());
     var arena = try publish(&m);
     defer arena.deinit();

@@ -161,6 +161,12 @@ pub const UsingCapabilities = struct {
     }
 };
 
+const host = @import("builtin");
+pub const host_target = if (host.os.tag == .linux)
+    @tagName(host.cpu.arch) ++ "-unknown-linux-" ++ @tagName(host.abi)
+else
+    "aarch64-apple-darwin";
+
 pub const LoadOptions = struct {
     pub fn cargoPaths(self: LoadOptions) CargoPaths {
         return .{ .cargo_home = lookupEnv(self.environ, "CARGO_HOME"), .home = lookupEnv(self.environ, "HOME") };
@@ -185,7 +191,7 @@ pub const LoadOptions = struct {
     resident_key: ?[32]u8 = null,
     using_capabilities: ?*?UsingCapabilities = null,
     heap_policy: enum { registry_only, all, disabled } = .registry_only,
-    target: []const u8 = "aarch64-apple-darwin",
+    target: []const u8 = host_target,
     patch_policy: manifest.patches.PatchPolicy = .{},
     /// Caller owns the cache arena across workspace loads.
     build_scripts: ?struct { cache: *runner.Cache, allocator: Allocator, files: []const runner.Pair = &.{} } = null,
@@ -402,7 +408,7 @@ pub const Workspace = struct {
     pub fn loadFromSource(gpa: Allocator, crate_name: []const u8, src: []const u8) !Workspace {
         var ws = try initEmpty(gpa, false);
         errdefer ws.deinit(gpa);
-        try ws.addInMemoryCrate(gpa, crate_name, src);
+        try ws.addInMemoryCrate(gpa, crate_name, src, .{});
         try ws.crate_dag_order.append(gpa, 0);
         return ws;
     }
@@ -417,7 +423,7 @@ pub const Workspace = struct {
     ) !Workspace {
         var ws = try initEmpty(gpa, opts.include_tests);
         errdefer ws.deinit(gpa);
-        try ws.addInMemoryCrate(gpa, crate_name, src);
+        try ws.addInMemoryCrate(gpa, crate_name, src, opts);
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         var graph = CargoGraph{ .tmp = arena.allocator(), .io = io };
@@ -428,8 +434,9 @@ pub const Workspace = struct {
         return ws;
     }
 
-    fn addInMemoryCrate(self: *Workspace, gpa: Allocator, crate_name: []const u8, src_in: []const u8) !void {
-        const cfg_env = macro.CfgEnv{ .is_test = self.include_tests };
+    fn addInMemoryCrate(self: *Workspace, gpa: Allocator, crate_name: []const u8, src_in: []const u8, opts: LoadOptions) !void {
+        var cfg_env: macro.CfgEnv = .{};
+        CargoGraph.configureTarget(&cfg_env, opts, false);
         var committed = false;
         var owned = try lang.expandBlazeSource(gpa, crate_name, src_in);
         errdefer if (!committed) if (owned) |buf| gpa.free(buf);
@@ -544,7 +551,7 @@ test "late module discovery preserves sibling roots and module links" {
     var ws = try Workspace.initEmpty(gpa, false);
     defer ws.deinit(gpa);
     for ([_][]const u8{ "a", "b", "a_child", "b_child" }) |name|
-        try ws.addInMemoryCrate(gpa, name, "");
+        try ws.addInMemoryCrate(gpa, name, "", .{});
     ws.crates.len = 2;
     ws.files.items(.crate_id)[2] = 0;
     ws.files.items(.crate_id)[3] = 1;

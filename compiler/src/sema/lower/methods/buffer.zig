@@ -14,7 +14,7 @@ const FnLowerer = root.FnLowerer;
 pub fn pushVec(self: *FnLowerer, vec: Val, value_in: Val) !void {
     const elem = self.bufferElem(vec.ty);
     if (elem == typeck.TY_U8) {
-        _ = try self.b.call(try ensureVecPushFn(self.gpa, self.out), .void, &.{ vec.val, value_in.val });
+        _ = try self.b.call(try ensureVecPushFn(self.gpa, self.out, root.runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env)), .void, &.{ vec.val, value_in.val });
         return;
     }
     // Snapshot aggregate values before reserveVec so `v.push(v[0])` cannot alias a grown/unmapped buffer.
@@ -156,7 +156,7 @@ pub fn copyBuffer(self: *FnLowerer, ty: TypeId, source: Val) !Val {
         const data = try self.b.load64(source.val, 0);
         const len = try self.b.load64(source.val, 8);
         const bytes = try self.b.mul(len, stride);
-        _ = try self.b.call(try ensureVecExtendFn(self.gpa, self.out), .void, &.{ vec.val, data, bytes });
+        _ = try self.b.call(try ensureVecExtendFn(self.gpa, self.out, root.runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env)), .void, &.{ vec.val, data, bytes });
         const capacity = try self.b.load64(vec.val, 16);
         try self.b.store64(vec.val, len, 8);
         try self.b.store64(vec.val, try self.b.udiv(capacity, stride), 16);
@@ -214,7 +214,7 @@ pub fn extendBuffer(self: *FnLowerer, vec: Val, source: Val, mode: ElementTransf
     const sl = try self.coerceToByteSlice(source);
     const elem = self.bufferElem(vec.ty);
     if (elem == typeck.TY_U8) {
-        _ = try self.b.call(try ensureVecExtendFn(self.gpa, self.out), .void, &.{ vec.val, sl.val, sl.len });
+        _ = try self.b.call(try ensureVecExtendFn(self.gpa, self.out, root.runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env)), .void, &.{ vec.val, sl.val, sl.len });
         return;
     }
     _ = try self.reserveVec(vec, elem, sl.len);

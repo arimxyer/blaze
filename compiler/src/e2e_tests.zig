@@ -1,12 +1,12 @@
-//! Live Real-Rust End-to-End Verification Suite on Apple Silicon.
+//! Live Real-Rust End-to-End Verification Suite on the native host.
 //!
 //! Proofs:
-//! 1. `nocore_min` (`#![no_core]`) & `nostd_min` (`#![no_std]`): MAP_JIT + ad-hoc signed Mach-O
-//!    (`codesign --verify --strict` PASS, exits `42`, sysroot_crates == 0 / <= 1, zero LangTwice).
+//! 1. `nocore_min` (`#![no_core]`) & `nostd_min` (`#![no_std]`): native JIT + standalone executable
+//!    (signed Mach-O on Apple Silicon, linked ELF on Linux x86_64, exits `42`, minimal sysroot).
 //! 2. Real recursive `fib(10)`, `sum_slice(&[u8])`, and `struct Match` (`new/start/end/len/is_empty/offset`)
-//!    compiled from Rust source -> MAP_JIT live execution!
+//!    compiled from Rust source -> live native JIT execution!
 //! 3. Real `grep-matcher` `ByteSet([u64; 4])` + `Match` + `memchr::memchr` compiled directly from `.rs`
-//!    source -> MAP_JIT AND standalone signed Mach-O (`codesign --verify --strict` PASS, exits `13`)!
+//!    source -> native JIT AND standalone executable (exits `13`)!
 //! 4. Real upstream `/Volumes/Projects/tmp/big-repos/ripgrep` 105-file workspace `sema` check
 //!    (0 crashes, exact file/item/fn counts & cold ms)!
 //! 5. Real Rust function compiled with `--sfi` emitting verified `BTI c` + `[x26, wN, uxtw]` +
@@ -24,12 +24,59 @@ const opt = @import("ir/opt.zig");
 const aarch64 = @import("codegen/aarch64.zig");
 const jit = @import("codegen/jit.zig");
 const macho = @import("codegen/macho.zig");
+const accel_wire = @import("cli/accel_wire.zig");
 
 const ripgrep_root = "/Volumes/Projects/tmp/big-repos/ripgrep";
 
 inline fn elapsedMs(t0: Io.Clock.Timestamp, t1: Io.Clock.Timestamp) f64 {
     const ns: i96 = @max(@as(i96, 1), t0.durationTo(t1).raw.nanoseconds);
     return @as(f64, @floatFromInt(ns)) / @as(f64, std.time.ns_per_ms);
+}
+
+const native_macho = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
+const native_elf = @import("builtin").os.tag == .linux and @import("builtin").cpu.arch == .x86_64;
+const native_executable = native_macho or native_elf;
+
+/// Use the same lowered argc/argv entry and linker as production builds.
+/// Signing is an Apple-only assertion, not an ELF assertion.
+fn writeNativeExecutable(
+    gpa: std.mem.Allocator,
+    io: Io,
+    path: []const u8,
+    lowered: *const lower.LoweredModule,
+    crate_name: []const u8,
+) !u32 {
+    const entry = lowered.entry_fn orelse return error.MissingMain;
+    if (native_macho) {
+        var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
+        defer compiled.deinit(gpa);
+        try macho.writeExecutableFile(gpa, io, path, &compiled, entry, crate_name);
+        errdefer Io.Dir.deleteFileAbsolute(io, path) catch {};
+        const cs_res = try std.process.run(gpa, io, .{
+            .argv = &.{ "codesign", "--verify", "--strict", path },
+        });
+        defer gpa.free(cs_res.stdout);
+        defer gpa.free(cs_res.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cs_res.term);
+        return compiled.code_words;
+    } else if (native_elf) {
+        var compiled = try x86_64.compileModule(gpa, &lowered.module, .native);
+        defer compiled.deinit(gpa);
+        const bytes = try accel_wire.linkX86(gpa, &compiled, entry, lowered.module.functions.items[entry].ret_type == .void, false);
+        defer gpa.free(bytes);
+        const file = try Io.Dir.createFileAbsolute(io, path, .{ .permissions = .fromMode(0o755) });
+        defer file.close(io);
+        errdefer Io.Dir.deleteFileAbsolute(io, path) catch {};
+        try file.writeStreamingAll(io, bytes);
+        try file.setPermissions(io, .fromMode(0o755));
+        return std.math.divCeil(u32, compiled.code_len, 4) catch unreachable;
+    } else {
+        return error.UnsupportedPlatform;
+    }
+}
+
+fn jitCodeWords(code: *const jit.HostBackend.CompiledModule) u32 {
+    return if (@import("builtin").cpu.arch == .x86_64) std.math.divCeil(u32, code.code_len, 4) catch unreachable else code.code_words;
 }
 
 const CompiledRunResult = struct {
@@ -39,12 +86,12 @@ const CompiledRunResult = struct {
     code_words: u32,
 };
 
-fn compileRunAndVerifyMachO(
+fn compileRunAndVerifyNative(
     gpa: std.mem.Allocator,
     io: Io,
     crate_name: []const u8,
     rust_src: []const u8,
-    macho_path: []const u8,
+    executable_path: []const u8,
     expected_exit: u8,
 ) !CompiledRunResult {
     const t0 = Io.Clock.Timestamp.now(io, .boot);
@@ -72,7 +119,7 @@ fn compileRunAndVerifyMachO(
     _ = try opt.optimizeModule(gpa, &lowered_jit.module);
     try opt.validateModule(gpa, &lowered_jit.module);
 
-    var compiled_jit = try aarch64.compileModule(gpa, &lowered_jit.module, .native);
+    var compiled_jit = try jit.HostBackend.compileModule(gpa, &lowered_jit.module, .native);
     defer compiled_jit.deinit(gpa);
 
     var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
@@ -80,50 +127,43 @@ fn compileRunAndVerifyMachO(
     const jit_ret = try arena.call0(lowered_jit.main_fn.?);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
 
-    // 2. Standalone signed Mach-O executable + `codesign --verify --strict` + live execution!
-    var lowered_bin = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
-        .mode = .native,
-        .emit_macho_entry = true,
-    });
-    defer lowered_bin.deinit(gpa);
+    try testing.expectEqual(expected_exit, @as(u8, @truncate(jit_ret)));
+    if (native_executable) {
+        // 2. Standalone native executable, signed and verified on Apple Silicon.
+        var lowered_bin = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
+            .mode = .native,
+            .emit_macho_entry = true,
+        });
+        defer lowered_bin.deinit(gpa);
 
-    try opt.validateModule(gpa, &lowered_bin.module);
-    _ = try opt.optimizeModule(gpa, &lowered_bin.module);
-    try opt.validateModule(gpa, &lowered_bin.module);
+        try opt.validateModule(gpa, &lowered_bin.module);
+        _ = try opt.optimizeModule(gpa, &lowered_bin.module);
+        try opt.validateModule(gpa, &lowered_bin.module);
 
-    var compiled_bin = try aarch64.compileModule(gpa, &lowered_bin.module, .native);
-    defer compiled_bin.deinit(gpa);
+        _ = try writeNativeExecutable(gpa, io, executable_path, &lowered_bin, crate_name);
+        defer Io.Dir.deleteFileAbsolute(io, executable_path) catch {};
 
-    try macho.writeExecutableFile(gpa, io, macho_path, &compiled_bin, lowered_bin.entry_fn.?, crate_name);
-    defer Io.Dir.deleteFileAbsolute(io, macho_path) catch {};
-
-    const cs_res = try std.process.run(gpa, io, .{
-        .argv = &.{ "codesign", "--verify", "--strict", macho_path },
-    });
-    defer gpa.free(cs_res.stdout);
-    defer gpa.free(cs_res.stderr);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cs_res.term);
-
-    const run_res = try std.process.run(gpa, io, .{
-        .argv = &.{macho_path},
-    });
-    defer gpa.free(run_res.stdout);
-    defer gpa.free(run_res.stderr);
-    try testing.expectEqual(std.process.Child.Term{ .exited = expected_exit }, run_res.term);
+        const run_res = try std.process.run(gpa, io, .{
+            .argv = &.{executable_path},
+        });
+        defer gpa.free(run_res.stdout);
+        defer gpa.free(run_res.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = expected_exit }, run_res.term);
+    }
 
     return .{
         .jit_ret = jit_ret,
         .sysroot_crates = ws.sysrootCrateCount(),
         .cold_ms = elapsedMs(t0, t1),
-        .code_words = compiled_jit.code_words,
+        .code_words = jitCodeWords(&compiled_jit),
     };
 }
 
 // ============================================================================
-// Test 1: `nocore_min` & `nostd_min` (MAP_JIT + Signed Mach-O + Minimal Sysroot)
+// Test 1: `nocore_min` & `nostd_min` (native JIT + standalone executable + minimal sysroot)
 // ============================================================================
 
-test "e2e 1: nocore_min & nostd_min -> MAP_JIT + codesign Mach-O exits 42 with minimal sysroot" {
+test "e2e 1: nocore_min & nostd_min -> native JIT + executable exits 42 with minimal sysroot" {
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -136,7 +176,7 @@ test "e2e 1: nocore_min & nostd_min -> MAP_JIT + codesign Mach-O exits 42 with m
         \\    helper(20)
         \\}
     ;
-    const r_nocore = try compileRunAndVerifyMachO(
+    const r_nocore = try compileRunAndVerifyNative(
         gpa,
         io,
         "nocore_min",
@@ -161,7 +201,7 @@ test "e2e 1: nocore_min & nostd_min -> MAP_JIT + codesign Mach-O exits 42 with m
         \\    compute(1, 9)
         \\}
     ;
-    const r_nostd = try compileRunAndVerifyMachO(
+    const r_nostd = try compileRunAndVerifyNative(
         gpa,
         io,
         "nostd_min",
@@ -282,7 +322,7 @@ test "e2e 2: real Rust fib(10), sum_slice(&[u8]), and impl Match -> live MAP_JIT
     _ = try opt.optimizeModule(gpa, &lowered.module);
     try opt.validateModule(gpa, &lowered.module);
 
-    var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
+    var compiled = try jit.HostBackend.compileModule(gpa, &lowered.module, .native);
     defer compiled.deinit(gpa);
 
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
@@ -309,7 +349,7 @@ test "e2e 2: real Rust fib(10), sum_slice(&[u8]), and impl Match -> live MAP_JIT
 // Test 3: Real `grep-matcher` `ByteSet` + `Match` + `memchr::memchr` From `.rs`!
 // ============================================================================
 
-test "e2e 3: real grep-matcher ByteSet + Match + memchr::memchr -> MAP_JIT + signed Mach-O exits 13" {
+test "e2e 3: real grep-matcher ByteSet + Match + memchr::memchr -> native JIT + executable exits 13" {
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -405,7 +445,7 @@ test "e2e 3: real grep-matcher ByteSet + Match + memchr::memchr -> MAP_JIT + sig
         \\}
     ;
 
-    const r = try compileRunAndVerifyMachO(
+    const r = try compileRunAndVerifyNative(
         gpa,
         io,
         "grep_matcher_live",
@@ -417,7 +457,7 @@ test "e2e 3: real grep-matcher ByteSet + Match + memchr::memchr -> MAP_JIT + sig
     try testing.expectEqual(@as(u32, 1), r.sysroot_crates);
 
     std.debug.print(
-        "\n[E2E-3] grep-matcher ByteSet+Match+memchr: exit=12 codesign=PASS code_words={d} cold={d:.3}ms\n",
+        "\n[E2E-3] grep-matcher ByteSet+Match+memchr: exit=12 code_words={d} cold={d:.3}ms\n",
         .{ r.code_words, r.cold_ms },
     );
 }
@@ -614,7 +654,7 @@ test "e2e 6: signed remainder, Option<&[u8]>, u64::MAX inclusive range, const ar
     _ = try opt.optimizeModule(gpa, &lowered.module);
     try opt.validateModule(gpa, &lowered.module);
 
-    var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
+    var compiled = try jit.HostBackend.compileModule(gpa, &lowered.module, .native);
     defer compiled.deinit(gpa);
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();
@@ -812,7 +852,7 @@ const MatcherFixture = struct {
     ;
 };
 
-test "e2e 7: matcher_crate_e2e — unmodified upstream ripgrep grep-matcher -> MAP_JIT + signed Mach-O exits 0" {
+test "e2e 7: matcher_crate_e2e — unmodified upstream ripgrep grep-matcher -> native JIT + executable exits 0" {
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -840,7 +880,7 @@ test "e2e 7: matcher_crate_e2e — unmodified upstream ripgrep grep-matcher -> M
     _ = try opt.optimizeModule(gpa, &lowered_jit.module);
     try opt.validateModule(gpa, &lowered_jit.module);
 
-    var compiled_jit = try aarch64.compileModule(gpa, &lowered_jit.module, .native);
+    var compiled_jit = try jit.HostBackend.compileModule(gpa, &lowered_jit.module, .native);
     defer compiled_jit.deinit(gpa);
     var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
     defer arena.deinit();
@@ -848,36 +888,29 @@ test "e2e 7: matcher_crate_e2e — unmodified upstream ripgrep grep-matcher -> M
     const t1 = Io.Clock.Timestamp.now(io, .boot);
     try testing.expectEqual(@as(u64, 0), jit_ret);
 
-    // 2. Standalone ad-hoc signed Mach-O executable + `codesign --verify --strict` + live execution!
-    const macho_path = "/tmp/blaze_e2e_upstream_matcher";
-    var lowered_bin = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .native, .emit_macho_entry = true });
-    defer lowered_bin.deinit(gpa);
-    try opt.validateModule(gpa, &lowered_bin.module);
-    _ = try opt.optimizeModule(gpa, &lowered_bin.module);
-    try opt.validateModule(gpa, &lowered_bin.module);
+    if (native_executable) {
+        // 2. Standalone native executable with the same exit status.
+        const executable_path = "/tmp/blaze_e2e_upstream_matcher";
+        var lowered_bin = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .native, .emit_macho_entry = true });
+        defer lowered_bin.deinit(gpa);
+        try opt.validateModule(gpa, &lowered_bin.module);
+        _ = try opt.optimizeModule(gpa, &lowered_bin.module);
+        try opt.validateModule(gpa, &lowered_bin.module);
 
-    var compiled_bin = try aarch64.compileModule(gpa, &lowered_bin.module, .native);
-    defer compiled_bin.deinit(gpa);
-    try macho.writeExecutableFile(gpa, io, macho_path, &compiled_bin, lowered_bin.entry_fn.?, "matcher_driver");
-    defer Io.Dir.deleteFileAbsolute(io, macho_path) catch {};
+        _ = try writeNativeExecutable(gpa, io, executable_path, &lowered_bin, "matcher_driver");
+        defer Io.Dir.deleteFileAbsolute(io, executable_path) catch {};
 
-    const cs_res = try std.process.run(gpa, io, .{
-        .argv = &.{ "codesign", "--verify", "--strict", macho_path },
-    });
-    defer gpa.free(cs_res.stdout);
-    defer gpa.free(cs_res.stderr);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cs_res.term);
-
-    const run_res = try std.process.run(gpa, io, .{
-        .argv = &.{macho_path},
-    });
-    defer gpa.free(run_res.stdout);
-    defer gpa.free(run_res.stderr);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run_res.term);
+        const run_res = try std.process.run(gpa, io, .{
+            .argv = &.{executable_path},
+        });
+        defer gpa.free(run_res.stdout);
+        defer gpa.free(run_res.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run_res.term);
+    }
 
     std.debug.print(
-        "\n[E2E-7] upstream ripgrep/crates/matcher (1,710 LOC, {d} files): jit=0 macho=0 codesign=PASS lowered_fns={d} code_words={d} cold={d:.3}ms\n",
-        .{ ws.files.len, lowered_jit.module.functions.items.len, compiled_jit.code_words, elapsedMs(t0, t1) },
+        "\n[E2E-7] upstream ripgrep/crates/matcher (1,710 LOC, {d} files): jit=0 lowered_fns={d} code_words={d} cold={d:.3}ms\n",
+        .{ ws.files.len, lowered_jit.module.functions.items.len, jitCodeWords(&compiled_jit), elapsedMs(t0, t1) },
     );
 }
 
@@ -1185,7 +1218,7 @@ fn runUpstreamTests(ws: *workspace.Workspace, filter: ?[]const u8) !struct { pas
     try opt.validateModule(gpa, &lowered.module);
     _ = try opt.optimizeModule(gpa, &lowered.module);
     try opt.validateModule(gpa, &lowered.module);
-    var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
+    var compiled = try jit.HostBackend.compileModule(gpa, &lowered.module, .native);
     defer compiled.deinit(gpa);
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();
@@ -1209,7 +1242,7 @@ fn runUpstreamTests(ws: *workspace.Workspace, filter: ?[]const u8) !struct { pas
     return .{ .passed = passed, .lines = upstream, .caught = caught };
 }
 
-test "e2e 10: u128 atto_usd + &dyn Trait vtable + String + Iterator + Darwin fs::read -> MAP_JIT + codesign Mach-O" {
+test "e2e 10: u128 atto_usd + &dyn Trait vtable + String + Iterator + fs::read -> native JIT + executable" {
     const io = testing.io;
     const path = "/tmp/blaze_e2e_rung2_input.txt";
     const input = try Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true });
@@ -1273,9 +1306,9 @@ test "e2e 10: u128 atto_usd + &dyn Trait vtable + String + Iterator + Darwin fs:
         \\    0
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, io, "rung2", src, "/tmp/blaze_e2e_rung2", 0);
+    const result = try compileRunAndVerifyNative(testing.allocator, io, "rung2", src, "/tmp/blaze_e2e_rung2", 0);
     try testing.expectEqual(@as(u64, 0), result.jit_ret);
-    std.debug.print("\n[E2E-10] jit=0 macho=0 codesign=PASS code_words={d} cold={d:.3}ms\n", .{ result.code_words, result.cold_ms });
+    std.debug.print("\n[E2E-10] jit=0 code_words={d} cold={d:.3}ms\n", .{ result.code_words, result.cold_ms });
 }
 
 // ============================================================================
@@ -1355,7 +1388,7 @@ test "Cargo test root imports a renamed dev dependency without its dev back-edge
 // &[T] slice methods, #[repr(C)] + size_of/align_of, Darwin env::args)
 // ============================================================================
 
-test "e2e 12: Rung-3 data enums + match destructuring + const/bitwise + Box/Vec/slice + repr(C) size_of + Darwin env::args" {
+test "e2e 12: Rung-3 data enums + match destructuring + const/bitwise + Box/Vec/slice + repr(C) size_of + env::args" {
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -1463,7 +1496,7 @@ test "e2e 12: Rung-3 data enums + match destructuring + const/bitwise + Box/Vec/
         \\    let joined = [&[10u8, 20][..], &[30u8][..]].concat();
         \\    if joined.len() != 3 || joined[2] != 30 { return 27; }
         \\
-        \\    // 5. Darwin env::args(): 0 in MAP_JIT, real CLI args in Mach-O!
+        \\    // 5. env::args(): empty in native JIT, real CLI args in a standalone executable.
         \\    let mut args = std::env::args();
         \\    let _prog = args.next();
         \\    if let Some(a1) = args.next() {
@@ -1493,42 +1526,82 @@ test "e2e 12: Rung-3 data enums + match destructuring + const/bitwise + Box/Vec/
     try opt.validateModule(gpa, &lowered_jit.module);
     _ = try opt.optimizeModule(gpa, &lowered_jit.module);
     try opt.validateModule(gpa, &lowered_jit.module);
-    var compiled_jit = try aarch64.compileModule(gpa, &lowered_jit.module, .native);
+    var compiled_jit = try jit.HostBackend.compileModule(gpa, &lowered_jit.module, .native);
     defer compiled_jit.deinit(gpa);
     var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
     defer arena.deinit();
     const jit_ret = try arena.call0(lowered_jit.main_fn.?);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
     try testing.expectEqual(@as(u64, 0), jit_ret);
+    if (native_executable) {
+        // 2. Native executable WITH real argc/argv.
+        const executable_path = "/tmp/blaze_e2e_rung3_hermetic";
+        var lowered_bin = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .native, .emit_macho_entry = true });
+        defer lowered_bin.deinit(gpa);
+        try opt.validateModule(gpa, &lowered_bin.module);
+        _ = try opt.optimizeModule(gpa, &lowered_bin.module);
+        try opt.validateModule(gpa, &lowered_bin.module);
+        _ = try writeNativeExecutable(gpa, io, executable_path, &lowered_bin, "rung3_hermetic");
+        defer Io.Dir.deleteFileAbsolute(io, executable_path) catch {};
 
-    // 2. Signed Mach-O proof WITH real Darwin argc/argv!
-    const macho_path = "/tmp/blaze_e2e_rung3_hermetic";
-    var lowered_bin = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .native, .emit_macho_entry = true });
-    defer lowered_bin.deinit(gpa);
-    try opt.validateModule(gpa, &lowered_bin.module);
-    _ = try opt.optimizeModule(gpa, &lowered_bin.module);
-    try opt.validateModule(gpa, &lowered_bin.module);
-    var compiled_bin = try aarch64.compileModule(gpa, &lowered_bin.module, .native);
-    defer compiled_bin.deinit(gpa);
-    try macho.writeExecutableFile(gpa, io, macho_path, &compiled_bin, lowered_bin.entry_fn.?, "rung3_hermetic");
-    defer Io.Dir.deleteFileAbsolute(io, macho_path) catch {};
+        const run_res = try std.process.run(gpa, io, .{
+            .argv = &.{ executable_path, "alpha", "beta" },
+        });
+        defer gpa.free(run_res.stdout);
+        defer gpa.free(run_res.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run_res.term);
+        try testing.expectEqualStrings("alpha:beta\n", run_res.stdout);
+    }
 
-    const cs_res = try std.process.run(gpa, io, .{
-        .argv = &.{ "codesign", "--verify", "--strict", macho_path },
-    });
-    defer gpa.free(cs_res.stdout);
-    defer gpa.free(cs_res.stderr);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cs_res.term);
+    std.debug.print("\n[E2E-12] Rung-3 hermetic: jit=0 code_words={d} cold={d:.3}ms\n", .{ jitCodeWords(&compiled_jit), elapsedMs(t0, t1) });
+}
 
-    const run_res = try std.process.run(gpa, io, .{
-        .argv = &.{ macho_path, "alpha", "beta" },
-    });
-    defer gpa.free(run_res.stdout);
-    defer gpa.free(run_res.stderr);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run_res.term);
-    try testing.expectEqualStrings("alpha:beta\n", run_res.stdout);
-
-    std.debug.print("\n[E2E-12] Rung-3 hermetic: jit=0 macho=0 args=alpha:beta codesign=PASS code_words={d} cold={d:.3}ms\n", .{ compiled_jit.code_words, elapsedMs(t0, t1) });
+test "e2e 12: Linux CLI ELF entry preserves argc/argv and main return status" {
+    if (!native_elf) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", gpa);
+    defer gpa.free(exe);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const body =
+        \\use std::io::Write;
+        \\fn check_args() {
+        \\    let mut args = std::env::args();
+        \\    assert!(args.next().is_some());
+        \\    assert_eq!(args.next().unwrap(), "alpha");
+        \\    assert_eq!(args.next().unwrap(), "beta");
+        \\    assert!(args.next().is_none());
+        \\    std::io::stdout().write_all(b"alpha:beta\n").unwrap();
+        \\}
+        \\
+    ;
+    const cases = [_]struct { main: []const u8, exit: u8 }{
+        .{ .main = "fn main() -> i32 { check_args(); 42 }", .exit = 42 },
+        .{ .main = "fn main() { check_args(); }", .exit = 0 },
+        .{ .main = "fn main() -> Result<(), u8> { check_args(); Ok(()) }", .exit = 0 },
+        .{ .main = "fn main() -> Result<(), u8> { check_args(); Err(7) }", .exit = 1 },
+    };
+    for (cases) |case| {
+        const source = try std.mem.concat(gpa, u8, &.{ body, case.main });
+        defer gpa.free(source);
+        try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = source });
+        const build = try std.process.run(gpa, io, .{
+            .cwd = .{ .dir = tmp.dir },
+            .argv = &.{ exe, "build", "main.rs", "--target", "x86_64-linux", "-o", "program" },
+        });
+        defer gpa.free(build.stdout);
+        defer gpa.free(build.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, build.term);
+        const run = try std.process.run(gpa, io, .{
+            .cwd = .{ .dir = tmp.dir },
+            .argv = &.{ "./program", "alpha", "beta" },
+        });
+        defer gpa.free(run.stdout);
+        defer gpa.free(run.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = case.exit }, run.term);
+        try testing.expectEqualStrings("alpha:beta\n", run.stdout);
+    }
 }
 
 // ============================================================================
@@ -1537,7 +1610,8 @@ test "e2e 12: Rung-3 data enums + match destructuring + const/bitwise + Box/Vec/
 // `globset/src/fnv.rs` (`Hasher`) + `printer/src/counter.rs` (`CounterWriter`)
 // ============================================================================
 
-test "e2e 13: upstream ripgrep CLI search binary (grep_matcher + lines + fnv + counter) -> codesign + live file search" {
+test "e2e 13: upstream ripgrep CLI search binary (grep_matcher + lines + fnv + counter) -> native executable + live file search" {
+    if (!native_executable) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -1593,7 +1667,7 @@ test "e2e 13: upstream ripgrep CLI search binary (grep_matcher + lines + fnv + c
     ;
 
     const target_file = ripgrep_root ++ "/crates/matcher/src/lib.rs";
-    const macho_path = "/tmp/blaze_e2e_rung3_rg_cli";
+    const executable_path = "/tmp/blaze_e2e_rung3_rg_cli";
 
     const t0 = Io.Clock.Timestamp.now(io, .boot);
     var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, io, "rg_cli", driver_src, .{
@@ -1619,21 +1693,12 @@ test "e2e 13: upstream ripgrep CLI search binary (grep_matcher + lines + fnv + c
     _ = try opt.optimizeModule(gpa, &lowered_bin.module);
     try opt.validateModule(gpa, &lowered_bin.module);
 
-    var compiled_bin = try aarch64.compileModule(gpa, &lowered_bin.module, .native);
-    defer compiled_bin.deinit(gpa);
-    try macho.writeExecutableFile(gpa, io, macho_path, &compiled_bin, lowered_bin.entry_fn.?, "rg_cli");
-    defer Io.Dir.deleteFileAbsolute(io, macho_path) catch {};
+    const code_words = try writeNativeExecutable(gpa, io, executable_path, &lowered_bin, "rg_cli");
+    defer Io.Dir.deleteFileAbsolute(io, executable_path) catch {};
     const t1 = Io.Clock.Timestamp.now(io, .boot);
 
-    const cs_res = try std.process.run(gpa, io, .{
-        .argv = &.{ "codesign", "--verify", "--strict", macho_path },
-    });
-    defer gpa.free(cs_res.stdout);
-    defer gpa.free(cs_res.stderr);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cs_res.term);
-
     const run_res = try std.process.run(gpa, io, .{
-        .argv = &.{ macho_path, "pub struct Match", target_file },
+        .argv = &.{ executable_path, "pub struct Match", target_file },
     });
     defer gpa.free(run_res.stdout);
     defer gpa.free(run_res.stderr);
@@ -1641,8 +1706,8 @@ test "e2e 13: upstream ripgrep CLI search binary (grep_matcher + lines + fnv + c
     try testing.expectEqualStrings("pub struct Match {\n", run_res.stdout);
 
     std.debug.print(
-        "\n[E2E-13] upstream ripgrep CLI (matcher+lines+fnv+counter): codesign=PASS exit=0 match={s} code_words={d} cold={d:.3}ms\n",
-        .{ std.mem.trimEnd(u8, run_res.stdout, "\n"), compiled_bin.code_words, elapsedMs(t0, t1) },
+        "\n[E2E-13] upstream ripgrep CLI (matcher+lines+fnv+counter): exit=0 match={s} code_words={d} cold={d:.3}ms\n",
+        .{ std.mem.trimEnd(u8, run_res.stdout, "\n"), code_words, elapsedMs(t0, t1) },
     );
 }
 
@@ -1679,7 +1744,7 @@ test "e2e 14: Rung-4 hermetic — macro_rules!, [T; N] const generics, BTreeMap/
         \\    assert_eq!(values.len(), 3);
         \\    assert_eq!(values[0], 6);
         \\    assert_ne!(key, values[1]);
-        \\    assert!(cfg!(target_os = "macos"));
+    ++ "\n    assert!(cfg!(target_os = \"" ++ @tagName(@import("builtin").os.tag) ++ "\"));\n" ++
         \\    assert_eq!(concat!("ab", "cd"), "abcd");
         \\    assert_eq!(stringify!(key), "key");
         \\    assert_eq!(format!("k{}", key), "k6");
@@ -1730,9 +1795,9 @@ test "e2e 14: Rung-4 hermetic — macro_rules!, [T; N] const generics, BTreeMap/
         \\    0
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, io, "rung4_hermetic", src, "/tmp/blaze_e2e14_bin", 0);
+    const result = try compileRunAndVerifyNative(testing.allocator, io, "rung4_hermetic", src, "/tmp/blaze_e2e14_bin", 0);
     try testing.expectEqual(@as(u64, 0), result.jit_ret);
-    std.debug.print("\n[E2E-14] Rung-4 hermetic: jit=0 macho=0 codesign=PASS code_words={d} cold={d:.3}ms\n", .{ result.code_words, result.cold_ms });
+    std.debug.print("\n[E2E-14] Rung-4 hermetic: jit=0 code_words={d} cold={d:.3}ms\n", .{ result.code_words, result.cold_ms });
 }
 
 // Decode the integer instruction classes emitted by the two SFI backends.
@@ -1886,6 +1951,7 @@ test "e2e 16: CLI UX — unknown target prints clean diagnostic + hint with zero
 }
 
 test "e2e 17: multi-crate upstream ripgrep recursive walker CLI (matcher+lines+fnv+pathutil+counter+escape)" {
+    if (!native_executable) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     Io.Dir.cwd().access(io, ripgrep_root, .{}) catch |err| switch (err) {
@@ -1946,7 +2012,7 @@ test "e2e 17: multi-crate upstream ripgrep recursive walker CLI (matcher+lines+f
         \\    println!("SUMMARY files={} matches={} bytes_written={}", stats.files, stats.matches, stats.bytes_written);
         \\}
     ;
-    const macho_path = "/tmp/blaze_e2e17_rg_cli";
+    const executable_path = "/tmp/blaze_e2e17_rg_cli";
     const t0 = Io.Clock.Timestamp.now(io, .boot);
     var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, io, "rg_walk", driver_src, .{
         .deps = &.{
@@ -1973,21 +2039,12 @@ test "e2e 17: multi-crate upstream ripgrep recursive walker CLI (matcher+lines+f
     _ = try opt.optimizeModule(gpa, &lowered_bin.module);
     try opt.validateModule(gpa, &lowered_bin.module);
 
-    var compiled_bin = try aarch64.compileModule(gpa, &lowered_bin.module, .native);
-    defer compiled_bin.deinit(gpa);
-    try macho.writeExecutableFile(gpa, io, macho_path, &compiled_bin, lowered_bin.entry_fn.?, "rg_walk");
-    defer Io.Dir.deleteFileAbsolute(io, macho_path) catch {};
+    _ = try writeNativeExecutable(gpa, io, executable_path, &lowered_bin, "rg_walk");
+    defer Io.Dir.deleteFileAbsolute(io, executable_path) catch {};
     const t1 = Io.Clock.Timestamp.now(io, .boot);
 
-    const cs_res = try std.process.run(gpa, io, .{
-        .argv = &.{ "codesign", "--verify", "--strict", macho_path },
-    });
-    defer gpa.free(cs_res.stdout);
-    defer gpa.free(cs_res.stderr);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cs_res.term);
-
     const run_res = try std.process.run(gpa, io, .{
-        .argv = &.{ macho_path, "pub struct Match {", ripgrep_root ++ "/crates" },
+        .argv = &.{ executable_path, "pub struct Match {", ripgrep_root ++ "/crates" },
     });
     defer gpa.free(run_res.stdout);
     defer gpa.free(run_res.stderr);
@@ -2009,7 +2066,7 @@ test "e2e 17: multi-crate upstream ripgrep recursive walker CLI (matcher+lines+f
     try testing.expect(counts[2] > 0);
     try testing.expectEqual(records.len, counts[2]);
     try testing.expectEqual(std.mem.countScalar(u8, records, '\n'), counts[1]);
-    std.debug.print("\n[E2E-17] upstream ripgrep recursive walker CLI: codesign=PASS exit=0 {s} cold={d:.3}ms\n", .{ summary, elapsedMs(t0, t1) });
+    std.debug.print("\n[E2E-17] upstream ripgrep recursive walker CLI: exit=0 {s} cold={d:.3}ms\n", .{ summary, elapsedMs(t0, t1) });
 }
 
 const valid_store = @import("valid_store.zig");
@@ -2070,7 +2127,7 @@ fn checkAndRunWorkspaceWith(ws: *workspace.Workspace, comptime run: anytype) !u6
     _ = try opt.optimizeModule(gpa, &lowered_jit.module);
     try opt.validateModule(gpa, &lowered_jit.module);
 
-    var compiled_jit = try aarch64.compileModule(gpa, &lowered_jit.module, .native);
+    var compiled_jit = try jit.HostBackend.compileModule(gpa, &lowered_jit.module, .native);
     defer compiled_jit.deinit(gpa);
 
     var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
@@ -2442,18 +2499,19 @@ test "e2e 32: blaze test executes upstream lexopt 0.3.2 ValueExt and Error tests
     try expectLockedTests("lexopt", "0.3.2", "test_errors", 1);
 }
 
-test "extern C sysconf and gethostname via MAP_JIT and signed Mach-O" {
+test "extern C sysconf and gethostname via native JIT and executable" {
     const src =
         \\extern "C" {
         \\    fn sysconf(name: i32) -> i64;
         \\    fn gethostname(buf: *mut u8, len: usize) -> i32;
         \\    #[cfg_attr(target_os = "macos", link_name = "\x01_getpid")]
+        \\    #[cfg_attr(target_os = "linux", link_name = "getpid")]
         \\    fn renamed_pid() -> core::ffi::c_int;
         \\}
         \\fn main() -> u64 {
         \\    let mut buf = [0u8; 256];
         \\    unsafe {
-        \\        if sysconf(72) <= 0 { return 1; }
+        \\        if sysconf(if cfg!(target_os = "linux") { 180 } else { 72 }) <= 0 { return 1; }
         \\        if gethostname(buf.as_mut_ptr(), 256) != 0 { return 2; }
         \\        if renamed_pid() <= 0 { return 4; }
         \\    }
@@ -2461,7 +2519,7 @@ test "extern C sysconf and gethostname via MAP_JIT and signed Mach-O" {
         \\    42
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "ffi_hostname", src, "/tmp/blaze_ffi_hostname", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "ffi_hostname", src, "/tmp/blaze_ffi_hostname", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -2507,7 +2565,7 @@ test "e2e: Vec shifts and removed values, String and Cow append assignment" {
         \\    0
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "vec_append", src, "/tmp/blaze_e2e_vec_append", 0);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "vec_append", src, "/tmp/blaze_e2e_vec_append", 0);
     try testing.expectEqual(@as(u64, 0), result.jit_ret);
 }
 
@@ -2551,7 +2609,7 @@ test "e2e: blanket Sub inherits Base slots through Arc<dyn Sub>" {
         \\    42
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "dyn_sub", src, "/tmp/blaze_e2e_dyn_sub", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "dyn_sub", src, "/tmp/blaze_e2e_dyn_sub", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -2585,7 +2643,7 @@ test "e2e: from_fn returns Some early and resets captures for each flat_map item
         \\    42
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "from_fn_iter", src, "/tmp/blaze_e2e_from_fn_iter", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "from_fn_iter", src, "/tmp/blaze_e2e_from_fn_iter", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -2639,7 +2697,7 @@ test "e2e: blanket iterator extension stores a slice cursor and zips projected i
         \\    42
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "iter_ext", src, "/tmp/blaze_e2e_iter_ext", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "iter_ext", src, "/tmp/blaze_e2e_iter_ext", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -2691,7 +2749,7 @@ test "e2e: Index and IndexMut with a newtype on Vec, boxed slices and a user typ
         \\    42
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "index_id", src, "/tmp/blaze_e2e_index_id", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "index_id", src, "/tmp/blaze_e2e_index_id", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -2724,7 +2782,7 @@ test "e2e: inline and where Into bounds select generic From for borrowed inputs"
         \\    42
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "into_bound", src, "/tmp/blaze_e2e_into_bound", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "into_bound", src, "/tmp/blaze_e2e_into_bound", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -2751,7 +2809,7 @@ test "e2e: reference blanket methods dispatch through builtin and nominal bounds
         \\    42
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "ref_blanket", src, "/tmp/blaze_e2e_ref_blanket", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "ref_blanket", src, "/tmp/blaze_e2e_ref_blanket", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -2783,7 +2841,7 @@ test "e2e: infer generic closure outputs from impl Trait, where and inline bound
         \\    combined
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "closure_outputs", src, "/tmp/blaze_e2e_closure_outputs", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "closure_outputs", src, "/tmp/blaze_e2e_closure_outputs", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -2797,7 +2855,7 @@ test "e2e: generic function pointers combine explicit const arguments and signat
         \\    id(n(0) as u64)
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "generic_fn_ptr", src, "/tmp/blaze_e2e_generic_fn_ptr", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "generic_fn_ptr", src, "/tmp/blaze_e2e_generic_fn_ptr", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -2845,7 +2903,7 @@ test "e2e: Deferred invokes inline and boxed closures through specialized functi
         \\    value.get()
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "deferred", src, "/tmp/blaze_e2e_deferred", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "deferred", src, "/tmp/blaze_e2e_deferred", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -2879,7 +2937,7 @@ test "e2e: dispatch pointer trait methods with distinct const and mut owners" {
         \\    42
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "ptr_ext", src, "/tmp/blaze_e2e_ptr_ext", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "ptr_ext", src, "/tmp/blaze_e2e_ptr_ext", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -2917,7 +2975,7 @@ test "e2e: NEON Vector trait packs comparisons into a nibble movemask" {
         \\    42
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "neon_mask", src, "/tmp/blaze_e2e_neon_mask", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "neon_mask", src, "/tmp/blaze_e2e_neon_mask", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -2952,7 +3010,7 @@ test "e2e: NEON unsigned maxima, shifts, bitwise operations and table bounds" {
         \\    42
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "neon_shuffle", src, "/tmp/blaze_e2e_neon_shuffle", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "neon_shuffle", src, "/tmp/blaze_e2e_neon_shuffle", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -2986,7 +3044,7 @@ test "e2e: transmute preserves static and runtime NEON lanes" {
         \\    42
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "neon_transmute", src, "/tmp/blaze_e2e_neon_transmute", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "neon_transmute", src, "/tmp/blaze_e2e_neon_transmute", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -3032,7 +3090,7 @@ test "e2e: nested match and if infer large tuple payloads after a leading None" 
         \\    42
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "branch_payload", src, "/tmp/blaze_e2e_branch_payload", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "branch_payload", src, "/tmp/blaze_e2e_branch_payload", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
 }
 
@@ -3270,7 +3328,7 @@ test "live patches native derives execute in JIT and signed Mach-O" {
         \\    if p == q { q.x + q.y } else { 1 }
         \\}
     ;
-    const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "derive_point", src, "/tmp/blaze_e2e_derive_point", 42);
+    const result = try compileRunAndVerifyNative(testing.allocator, testing.io, "derive_point", src, "/tmp/blaze_e2e_derive_point", 42);
     try testing.expectEqual(42, result.jit_ret);
 }
 
@@ -3666,7 +3724,7 @@ test "demand lowering skips dead dependencies and retains indirect and dyn targe
     try testing.expectEqual(1, out.const_rodata_cache.count());
     for (out.module.functions.items) |func| try testing.expect(!std.mem.startsWith(u8, func.name, "dead_"));
     try opt.validateModule(gpa, &out.module);
-    var compiled = try aarch64.compileModule(gpa, &out.module, .native);
+    var compiled = try jit.HostBackend.compileModule(gpa, &out.module, .native);
     defer compiled.deinit(gpa);
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &out.module);
     defer arena.deinit();

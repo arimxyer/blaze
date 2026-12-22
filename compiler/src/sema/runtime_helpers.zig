@@ -1,4 +1,4 @@
-//! Demand-driven, zero-libc SSA runtime helpers.
+//! Demand-driven SSA runtime helpers.
 
 pub const DARWIN_SYS_MMAP = @import("runtime_helpers/common.zig").DARWIN_SYS_MMAP;
 pub const DARWIN_SYS_MUNMAP = @import("runtime_helpers/common.zig").DARWIN_SYS_MUNMAP;
@@ -54,6 +54,7 @@ pub const MetadataSource = @import("runtime_helpers/filesystem.zig").MetadataSou
 pub const emitFsMetadata = @import("runtime_helpers/filesystem.zig").emitFsMetadata;
 pub const emitFsCanonicalize = @import("runtime_helpers/filesystem.zig").emitFsCanonicalize;
 pub const emitFsReadDir = @import("runtime_helpers/filesystem.zig").emitFsReadDir;
+pub const emitLinuxRemoveTree = @import("runtime_helpers/filesystem.zig").emitLinuxRemoveTree;
 pub const emitFmtU64 = @import("runtime_helpers/format.zig").emitFmtU64;
 pub const emitFmtI64 = @import("runtime_helpers/format.zig").emitFmtI64;
 pub const emitBstrEscape = @import("runtime_helpers/format.zig").emitBstrEscape;

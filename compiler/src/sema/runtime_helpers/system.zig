@@ -4,7 +4,6 @@ const ssa = @import("common.zig").ssa;
 const FnId = @import("common.zig").FnId;
 const SsaBuilder = @import("common.zig").SsaBuilder;
 const DARWIN_SYS_MMAP = @import("common.zig").DARWIN_SYS_MMAP;
-const DARWIN_SYS_MUNMAP = @import("common.zig").DARWIN_SYS_MUNMAP;
 const DARWIN_SYS_EXIT = @import("common.zig").DARWIN_SYS_EXIT;
 const PROT_RW = @import("common.zig").PROT_RW;
 const MAP_PRIVATE_ANON = @import("common.zig").MAP_PRIVATE_ANON;
@@ -22,11 +21,13 @@ const ALLOC_TLS_BYTES = @import("common.zig").ALLOC_TLS_BYTES;
 const ALLOC_FREED_MAGIC = @import("common.zig").ALLOC_FREED_MAGIC;
 const ALLOC_NUM_CLASSES = @import("common.zig").ALLOC_NUM_CLASSES;
 const enter = @import("common.zig").enter;
+const FileAbi = @import("io.zig").FileAbi;
 
 /// Darwin has no BSD nanosleep syscall. With no descriptors, select waits
-/// solely for its timeval. Round up and bound each wait so conversion cannot
-/// overflow and an interrupt can cost at most one second of repeated work.
-pub fn emitThreadSleep(gpa: Allocator) !ssa.Function {
+/// solely for its timeval on both targets. Round up and bound each wait so
+/// conversion cannot overflow and an interrupt can cost at most one second
+/// of repeated work. Linux may overwrite the timeval, so refill it each time.
+pub fn emitThreadSleep(gpa: Allocator, abi: FileAbi) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_thread_sleep", &.{.u64}, .void);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -53,7 +54,7 @@ pub fn emitThreadSleep(gpa: Allocator) !ssa.Function {
     const scale = try b.constU64(std.time.us_per_s);
     try b.store64(tv, try b.udiv(micros, scale), 0);
     try b.store64(tv, try b.urem(micros, scale), 8);
-    const rc = try b.syscall(93, &.{ zero, zero, zero, zero, tv });
+    const rc = try b.syscall(abi.nr(.select, 93), &.{ zero, zero, zero, zero, tv });
     try b.writeVar(0, wait, left);
     try b.branch(try b.cmp(.cmp_eq, rc, try b.sub(zero, try b.constU64(4))), loop, checked); // EINTR
 
@@ -70,12 +71,12 @@ pub fn emitThreadSleep(gpa: Allocator) !ssa.Function {
     return b.finish();
 }
 
-pub fn emitThreadYield(gpa: Allocator) !ssa.Function {
+pub fn emitThreadYield(gpa: Allocator, abi: FileAbi) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_thread_yield", &.{}, .void);
     defer b.deinit();
     try enter(&b, try b.createBlock());
     // Darwin Mach swtch() offers the processor to another runnable thread.
-    _ = try b.syscall(@bitCast(@as(i32, -60)), &.{});
+    _ = try b.syscall(abi.nr(.sched_yield, @bitCast(@as(i32, -60))), &.{});
     try b.ret(null);
     return b.finish();
 }
@@ -291,7 +292,7 @@ pub fn emitBoxAlloc(gpa: Allocator) !ssa.Function {
 }
 
 /// Check the pointer residue before reading the header on the same page.
-pub fn emitBoxFree(gpa: Allocator) !ssa.Function {
+pub fn emitBoxFree(gpa: Allocator, abi: @import("io.zig").FileAbi) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_box_free", &.{.ptr}, .void);
     defer b.deinit();
 
@@ -329,7 +330,7 @@ pub fn emitBoxFree(gpa: Allocator) !ssa.Function {
     const page_off = try b.bitAnd(ptr, try b.constU64(4095));
     try b.branch(try b.cmp(.cmp_eq, page_off, header), unmap, done);
     try enter(&b, unmap);
-    _ = try b.syscall(DARWIN_SYS_MUNMAP, &.{ hdr, tag });
+    _ = try b.syscall(abi.nr(.munmap, @import("common.zig").DARWIN_SYS_MUNMAP), &.{ hdr, tag });
     try b.jump(done);
 
     try enter(&b, validate);

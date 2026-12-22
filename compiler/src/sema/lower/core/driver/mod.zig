@@ -517,7 +517,7 @@ fn lowerWorkspaceImpl(
         const wrapper = try emitTestEntry(gpa, tctx, abi, opts, test_path);
         test_fn.fn_id = try appendRuntimeHelper(gpa, &out, wrapper, 0, .void);
     }
-    // 3. Optionally emit standalone Mach-O `_blaze_entry` wrapper calling `main()` + Darwin `SYS_exit`.
+    // 3. Optionally emit the standalone argc/argv entry. Native backends map SYS_exit to the target ABI.
     if (opts.emit_macho_entry) {
         if (out.main_fn) |main_id| {
             const main_abi = out.fn_abis.items[main_id];

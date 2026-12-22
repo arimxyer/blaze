@@ -16,6 +16,7 @@ const ReaderAdapterOp = FnLowerer.ReaderAdapterOp;
 const primitiveFromName = root.primitiveFromName;
 const CallSite = @import("dispatch.zig").CallSite;
 const lowerArgument = @import("construct.zig").lowerArgument;
+const lowerOwnedArgument = @import("construct.zig").lowerOwnedArgument;
 const unknownFunction = @import("construct.zig").unknownFunction;
 const removeDirAll = @import("filesystem_net.zig").removeDirAll;
 
@@ -199,9 +200,11 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
                 return try self.wrapFd(try self.tctx.internHost(self.gpa, self.ws, kind), try self.toScalar(descriptor));
             }
             if (file and site.op == .from) {
-                const source = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
+                const source = (try lowerOwnedArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
                 if (self.tctx.hostType(.OwnedFd) != source.ty) return error.UnsupportedConstruct;
-                return try self.wrapFd(try self.tctx.internHost(self.gpa, self.ws, .File), try self.b.load32(source.val, 0));
+                const fd = try self.b.load32(source.val, 0);
+                try self.b.store32(source.val, try self.b.constU64(std.math.maxInt(u32)), 0);
+                return try self.wrapFd(try self.tctx.internHost(self.gpa, self.ws, .File), fd);
             }
             if (registry.narrow(FdMethod, site.op)) |method| {
                 const trait: []const u8 = switch (method) {
@@ -211,7 +214,11 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
                     .try_clone_to_owned => "BorrowedFd",
                 };
                 if (std.mem.eql(u8, ns, trait) or file or owned or site.namespace == .BorrowedFd) {
-                    if (try self.fsMethod((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()), last_str, &.{})) |value| return value;
+                    const input = if (method == .into_raw_fd)
+                        try lowerOwnedArgument(self, args[0], typeck.TY_ERROR)
+                    else
+                        try lowerArgument(self, args[0], typeck.TY_ERROR);
+                    if (try self.fsMethod(input orelse return try self.poisonVal(), last_str, &.{})) |value| return value;
                     return error.UnsupportedConstruct;
                 }
             }
@@ -235,7 +242,7 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
             return unknownFunction(self, call_node, segs);
         }
         if (args.len == 0 and site.namespace == .process and site.op == .id)
-            return .{ .kind = .scalar, .ty = typeck.TY_U32, .val = try self.b.syscall(20, &.{}) };
+            return .{ .kind = .scalar, .ty = typeck.TY_U32, .val = try self.b.syscall(if (root.runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env) == .linux_x86_64) @backingInt(std.os.linux.syscalls.X64.getpid) else 20, &.{}) };
         if (site.namespace == .fs) {
             const fs = @import("../stdlib.zig");
             if (args.len == 1 and site.op == .remove_dir_all) {

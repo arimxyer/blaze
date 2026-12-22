@@ -16,9 +16,10 @@ const DARWIN_SYS_CLOSE = @import("common.zig").DARWIN_SYS_CLOSE;
 const DARWIN_SYS_FCNTL = @import("common.zig").DARWIN_SYS_FCNTL;
 const ValueId = @import("common.zig").ValueId;
 const enter = @import("common.zig").enter;
+const FileAbi = @import("io.zig").FileAbi;
 
 /// Child layout: pid, three Option<fd> pairs, Option<wait status>.
-pub fn emitWait(gpa: Allocator) !ssa.Function {
+pub fn emitWait(gpa: Allocator, abi: FileAbi) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_wait", &.{.ptr}, .u64);
     defer b.deinit();
     try enter(&b, try b.createBlock());
@@ -38,11 +39,11 @@ pub fn emitWait(gpa: Allocator) !ssa.Function {
     const status = try b.stackAlloc(8, 8);
     try b.branch(try b.load64(child, 8), close, wait);
     try enter(&b, close);
-    _ = try b.syscall(DARWIN_SYS_CLOSE, &.{try b.load64(child, 16)});
+    _ = try b.syscall(abi.nr(.close, DARWIN_SYS_CLOSE), &.{try b.load64(child, 16)});
     try b.store64(child, zero, 8);
     try b.jump(wait);
     b.switchToBlock(wait);
-    const rc = try b.syscall(7, &.{ pid, status, zero, zero });
+    const rc = try b.syscall(abi.nr(.wait4, 7), &.{ pid, status, zero, zero });
     const done = try b.createBlock();
     try b.branch(try b.cmp(.cmp_eq, rc, try b.sub(zero, try b.constU64(4))), wait, done);
     try b.sealBlock(wait);
@@ -66,13 +67,13 @@ fn spawnCheck(b: *SsaBuilder, rc: ValueId, err: ValueId, failed: ssa.BlockId) !v
     try enter(b, next);
 }
 
-pub fn closeOwned(b: *SsaBuilder, slots: ValueId, offset: u32) !void {
+pub fn closeOwned(b: *SsaBuilder, slots: ValueId, offset: u32, abi: FileAbi) !void {
     const fd = try b.load64(slots, offset);
     const close = try b.createBlock();
     const next = try b.createBlock();
     try b.branch(try b.cmp(.cmp_lt, fd, try b.constU64(0)), next, close);
     try enter(b, close);
-    _ = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
+    _ = try b.syscall(abi.nr(.close, DARWIN_SYS_CLOSE), &.{fd});
     try b.store64(slots, try b.constU64(std.math.maxInt(u64)), offset);
     try b.jump(next);
     try enter(b, next);
@@ -249,7 +250,7 @@ fn spawnEnv(b: *SsaBuilder, plan: SpawnEnv, vec: ValueId) !ValueId {
 /// The spawn copy contains argv, three fd selectors and an optional
 /// NUL-terminated working directory (pointer and byte length).
 /// The fourth pipe reports child setup errors and closes on successful exec.
-pub fn emitSpawn(gpa: Allocator) !ssa.Function {
+pub fn emitSpawn(gpa: Allocator, abi: FileAbi) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_spawn", &.{ .ptr, .ptr }, .u64);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -264,7 +265,8 @@ pub fn emitSpawn(gpa: Allocator) !ssa.Function {
     const argv_bytes = try b.shl(try b.add(len, one), try b.constU64(3));
     const plan = try planSpawnEnv(&b, cmd, argv_bytes);
     const size = plan.size;
-    const argv = try b.syscall(DARWIN_SYS_MMAP, &.{ zero, size, try b.constU64(PROT_RW), try b.constU64(MAP_PRIVATE_ANON), none, zero });
+    const flags = if (abi == .linux_x86_64) 0x22 else MAP_PRIVATE_ANON;
+    const argv = try b.syscall(abi.nr(.mmap, DARWIN_SYS_MMAP), &.{ zero, size, try b.constU64(PROT_RW), try b.constU64(flags), none, zero });
     const oom = try b.createBlock();
     const init = try b.createBlock();
     try b.branch(try b.cmp(.cmp_lt, argv, zero), oom, init);
@@ -321,16 +323,23 @@ pub fn emitSpawn(gpa: Allocator) !ssa.Function {
             const null_dev = try b.createBlock();
             try b.branch(try b.cmp(.cmp_eq, spec, try b.sub(none, try b.constU64(2))), null_dev, next);
             try enter(&b, null_dev);
-            const fd = try b.syscall(DARWIN_SYS_OPEN, &.{ dev, try b.constU64(2), zero });
+            const fd = try b.syscall(abi.nr(.open, DARWIN_SYS_OPEN), &.{ dev, try b.constU64(2), zero });
             try spawnCheck(&b, fd, err, failed);
             try b.store64(slots, fd, n * 16);
             try b.jump(next);
             try enter(&b, pipe);
         }
-        const pair = try b.syscall(42, &.{});
-        try spawnCheck(&b, pair, err, failed);
-        try b.store64(slots, try b.bitAnd(pair, try b.constU64(0xffffffff)), n * 16 + (if (n == 0) 0 else 8));
-        try b.store64(slots, try b.lsr(pair, try b.constU64(32)), n * 16 + (if (n == 0) 8 else 0));
+        const read_fd, const write_fd = if (abi == .linux_x86_64) pair: {
+            const fds = try b.stackAlloc(8, 4);
+            try spawnCheck(&b, try b.syscall(abi.nr(.pipe2, 0), &.{ fds, try b.constU64(abi.flags().cloexec) }), err, failed);
+            break :pair .{ try b.load32(fds, 0), try b.load32(fds, 4) };
+        } else pair: {
+            const pair_value = try b.syscall(42, &.{});
+            try spawnCheck(&b, pair_value, err, failed);
+            break :pair .{ try b.bitAnd(pair_value, try b.constU64(0xffffffff)), try b.lsr(pair_value, try b.constU64(32)) };
+        };
+        try b.store64(slots, read_fd, n * 16 + (if (n == 0) 0 else 8));
+        try b.store64(slots, write_fd, n * 16 + (if (n == 0) 8 else 0));
         try b.jump(next);
         try enter(&b, next);
     }
@@ -347,19 +356,19 @@ pub fn emitSpawn(gpa: Allocator) !ssa.Function {
         try enter(&b, check);
         try b.branch(try b.cmp(.cmp_ult, fd, first_free), move, protect);
         try enter(&b, move);
-        const dup = try b.syscall(DARWIN_SYS_FCNTL, &.{ fd, zero, first_free }); // F_DUPFD
+        const dup = try b.syscall(abi.nr(.fcntl, DARWIN_SYS_FCNTL), &.{ fd, zero, first_free }); // F_DUPFD
         try spawnCheck(&b, dup, err, failed);
         try b.store64(slots, dup, n * 8);
-        _ = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
+        _ = try b.syscall(abi.nr(.close, DARWIN_SYS_CLOSE), &.{fd});
         try b.jump(protect);
         try enter(&b, protect);
         const owned = try b.load64(slots, n * 8);
-        try spawnCheck(&b, try b.syscall(DARWIN_SYS_FCNTL, &.{ owned, try b.constU64(2), one }), err, failed);
+        try spawnCheck(&b, try b.syscall(abi.nr(.fcntl, DARWIN_SYS_FCNTL), &.{ owned, try b.constU64(2), one }), err, failed);
         try b.jump(next);
         try enter(&b, next);
     }
     const report = try b.load64(slots, 48);
-    const pid = try b.syscall(2, &.{});
+    const pid = try b.syscall(abi.nr(.fork, 2), &.{});
     try spawnCheck(&b, pid, err, failed);
     const exec = try b.createBlock();
     const parent = try b.createBlock();
@@ -370,7 +379,7 @@ pub fn emitSpawn(gpa: Allocator) !ssa.Function {
     const redirect_io = try b.createBlock();
     try b.branch(try b.cmp(.cmp_eq, cwd, zero), redirect_io, change_dir);
     try enter(&b, change_dir);
-    try spawnCheck(&b, try b.syscall(12, &.{cwd}), err, rejected); // chdir
+    try spawnCheck(&b, try b.syscall(abi.nr(.chdir, 12), &.{cwd}), err, rejected);
     try b.jump(redirect_io);
     try enter(&b, redirect_io);
     inline for (0..3) |n| {
@@ -381,12 +390,12 @@ pub fn emitSpawn(gpa: Allocator) !ssa.Function {
         const redirect = try b.createBlock();
         try b.branch(try b.cmp(.cmp_eq, fd, none), next, redirect);
         try enter(&b, redirect);
-        try spawnCheck(&b, try b.syscall(90, &.{ fd, try b.constU64(n) }), err, rejected);
+        try spawnCheck(&b, try b.syscall(abi.nr(.dup2, 90), &.{ fd, try b.constU64(n) }), err, rejected);
         try b.jump(next);
         try enter(&b, next);
     }
-    inline for (0..6) |n| try closeOwned(&b, slots, n * 8);
-    try closeOwned(&b, slots, 56);
+    inline for (0..6) |n| try closeOwned(&b, slots, n * 8, abi);
+    try closeOwned(&b, slots, 56, abi);
     const program = try b.load64(argv, 0);
     const plen = try b.load64(args, 8);
     const direct = try b.createBlock();
@@ -394,26 +403,26 @@ pub fn emitSpawn(gpa: Allocator) !ssa.Function {
     const slash = try b.memchr(program, try b.constU64('/'), plen);
     try b.branch(try b.cmp(.cmp_ult, slash, plen), direct, lookup);
     try enter(&b, lookup);
-    try execSearch(&b, program, plen, argv, env, err, rejected);
+    try execSearch(&b, program, plen, argv, env, err, rejected, abi);
     try enter(&b, direct);
-    const rc = try b.syscall(59, &.{ program, argv, env });
+    const rc = try b.syscall(abi.nr(.execve, 59), &.{ program, argv, env });
     try b.store64(err, try b.sub(zero, rc), 0);
     try b.jump(rejected);
     try enter(&b, rejected);
-    _ = try b.syscall(DARWIN_SYS_WRITE, &.{ report, err, try b.constU64(8) });
-    _ = try b.syscall(DARWIN_SYS_EXIT, &.{try b.constU64(127)});
+    _ = try b.syscall(abi.nr(.write, DARWIN_SYS_WRITE), &.{ report, err, try b.constU64(8) });
+    _ = try b.syscall(abi.nr(.exit, DARWIN_SYS_EXIT), &.{try b.constU64(127)});
     try b.ret(one);
     try enter(&b, parent);
-    inline for (0..4) |n| try closeOwned(&b, slots, n * 16);
+    inline for (0..4) |n| try closeOwned(&b, slots, n * 16, abi);
     const read = try b.createBlock();
     try b.jump(read);
     b.switchToBlock(read);
-    const got = try b.syscall(DARWIN_SYS_READ, &.{ try b.load64(slots, 56), err, try b.constU64(8) });
+    const got = try b.syscall(abi.nr(.read, DARWIN_SYS_READ), &.{ try b.load64(slots, 56), err, try b.constU64(8) });
     const check = try b.createBlock();
     try b.branch(try b.cmp(.cmp_eq, got, try b.sub(zero, try b.constU64(4))), read, check);
     try b.sealBlock(read);
     try enter(&b, check);
-    try closeOwned(&b, slots, 56);
+    try closeOwned(&b, slots, 56, abi);
     const success = try b.createBlock();
     const reap = try b.createBlock();
     try b.branch(try b.cmp(.cmp_eq, got, zero), success, reap);
@@ -422,7 +431,7 @@ pub fn emitSpawn(gpa: Allocator) !ssa.Function {
     const wait = try b.createBlock();
     try b.jump(wait);
     b.switchToBlock(wait);
-    const waited = try b.syscall(7, &.{ pid, zero, zero, zero });
+    const waited = try b.syscall(abi.nr(.wait4, 7), &.{ pid, zero, zero, zero });
     try b.branch(try b.cmp(.cmp_eq, waited, try b.sub(zero, try b.constU64(4))), wait, failed);
     try b.sealBlock(wait);
     try enter(&b, success);
@@ -434,18 +443,18 @@ pub fn emitSpawn(gpa: Allocator) !ssa.Function {
     }
     try b.store64(child, zero, 56);
     try b.store64(child, zero, 64);
-    _ = try b.syscall(DARWIN_SYS_MUNMAP, &.{ argv, size });
+    _ = try b.syscall(abi.nr(.munmap, DARWIN_SYS_MUNMAP), &.{ argv, size });
     try b.ret(zero);
     try enter(&b, failed);
-    inline for (0..8) |n| try closeOwned(&b, slots, n * 8);
-    _ = try b.syscall(DARWIN_SYS_MUNMAP, &.{ argv, size });
+    inline for (0..8) |n| try closeOwned(&b, slots, n * 8, abi);
+    _ = try b.syscall(abi.nr(.munmap, DARWIN_SYS_MUNMAP), &.{ argv, size });
     try b.ret(try b.load64(err, 0));
     return b.finish();
 }
 
 /// execvp-style search. A successful execve never returns. Only missing
 /// components and permission failures permit trying another directory.
-fn execSearch(b: *SsaBuilder, program: ValueId, plen: ValueId, argv: ValueId, env: ValueId, err: ValueId, rejected: ssa.BlockId) !void {
+fn execSearch(b: *SsaBuilder, program: ValueId, plen: ValueId, argv: ValueId, env: ValueId, err: ValueId, rejected: ssa.BlockId, abi: FileAbi) !void {
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
     const enoent = try b.constU64(2);
@@ -520,7 +529,7 @@ fn execSearch(b: *SsaBuilder, program: ValueId, plen: ValueId, argv: ValueId, en
     try b.branch(try b.cmp(.cmp_eq, j, plen), run, copy);
     try b.sealBlock(copy);
     try enter(b, run);
-    const errno = try b.sub(zero, try b.syscall(59, &.{ candidate, argv, env }));
+    const errno = try b.sub(zero, try b.syscall(abi.nr(.execve, 59), &.{ candidate, argv, env }));
     const denied = try b.cmp(.cmp_eq, errno, eacces);
     try b.store64(err, try b.select(.u64, denied, eacces, try b.load64(err, 0)), 0);
     const missing = try b.bitOr(try b.cmp(.cmp_eq, errno, enoent), try b.cmp(.cmp_eq, errno, try b.constU64(20)));

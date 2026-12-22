@@ -384,10 +384,6 @@ const Lower = struct {
             },
             // A Darwin open(path, flags, mode) would invoke Linux fstat(fd, stat).
             runtime.DARWIN_SYS_OPEN => if (args.len == 3) return error.UnsupportedOp,
-            // Linux lstat(path, stat) shares Darwin's close(fd) number.
-            runtime.DARWIN_SYS_CLOSE => if (args.len == 1) {
-                nr = @backingInt(Linux.close);
-            },
             runtime.DARWIN_SYS_MMAP => if (args.len == 6) {
                 // The runtime maps private, anonymous pages. Do not pass other
                 // Darwin flag combinations to Linux with a different meaning.
@@ -396,9 +392,6 @@ const Lower = struct {
                     return error.UnsupportedOp;
                 try enc.movImm32(c.b, c.a, .r10, 0x22); // Linux MAP_PRIVATE | MAP_ANONYMOUS
                 nr = @backingInt(Linux.mmap);
-            },
-            runtime.DARWIN_SYS_MUNMAP => if (args.len == 2) {
-                nr = @backingInt(Linux.munmap);
             },
             else => {},
         };

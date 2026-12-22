@@ -70,7 +70,7 @@ test "JIT acquire/release, atomic RMW and CAS under contention" {
         }
         try testing.expectEqual(order.len, next);
     }
-    var compiled = try aarch64.compileModule(allocator, &mod, .native);
+    var compiled = try jit.HostBackend.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
@@ -192,9 +192,9 @@ test "1. Braun SSA + aegraph opt + linear validator reduces redundant IR and pre
     try testing.expect(stats.strength_reduced > 0);
     try testing.expect(stats.dce_removed > 0);
 
-    // Compile to native AArch64 and verify live in MAP_JIT: ((x + 0) * 8 + (x * 8)) == x * 16!
+    // Verify the optimized expression on the host: ((x + 0) * 8 + (x * 8)) == x * 16.
     const fn_id = try mod.addFunction(allocator, func);
-    var compiled = try aarch64.compileModule(allocator, &mod, .native);
+    var compiled = try jit.HostBackend.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
 
     var arena = try jit.JitArena.load(allocator, &compiled);
@@ -246,7 +246,7 @@ test "dev flattens both users of a forward select chain to their dominating root
     _ = try opt.optimizeFuncDev(a, f);
     try opt.validateModule(a, &m);
     try testing.expect(std.mem.findScalar(ssa.Op, f.insts.items(.op), .select) == null);
-    var code = try aarch64.compileModule(a, &m, .native);
+    var code = try jit.HostBackend.compileModule(a, &m, .native);
     defer code.deinit(a);
     var arena = try jit.JitArena.load(a, &code);
     defer arena.deinit();
@@ -354,7 +354,7 @@ test "native IPRA drops a save only across a direct internal leaf call" {
     defer code.deinit(a);
     // FP/LR alone vs FP/LR plus an aligned callee-save slot.
     try testing.expectEqualSlices(u32, &.{ 16, 32, 32 }, code.fn_frame_sizes.items[1..]);
-    var arena = try jit.JitArena.load(a, &code);
+    var arena = try runCheckedImage(&m, &code);
     defer arena.deinit();
     try testing.expectEqual(45, try arena.call1(1, 41));
     try testing.expectEqual(45, try arena.call1(2, 41));
@@ -384,7 +384,7 @@ test "native ten argument call preserves register and stack argument order" {
     try caller.ret(try caller.call(id, .u64, &args));
     const entry = try m.addFunction(a, try caller.finish());
     try opt.validateModule(a, &m);
-    var code = try aarch64.compileModule(a, &m, .native);
+    var code = try jit.HostBackend.compileModule(a, &m, .native);
     defer code.deinit(a);
     var arena = try jit.JitArena.load(a, &code);
     defer arena.deinit();
@@ -509,7 +509,7 @@ test "2. Live MAP_JIT execution: recursive fib(10) == 55 and Braun loop sum_rang
     _ = try opt.optimizeModule(allocator, &mod);
     try opt.validateModule(allocator, &mod);
 
-    var compiled = try aarch64.compileModule(allocator, &mod, .native);
+    var compiled = try jit.HostBackend.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
 
     var arena = try jit.JitArena.load(allocator, &compiled);
@@ -645,7 +645,7 @@ test "3. Live MAP_JIT execution: grep-matcher ByteSet 256-bit stack bitset + mem
     _ = try opt.optimizeModule(allocator, &mod);
     try opt.validateModule(allocator, &mod);
 
-    var compiled = try aarch64.compileModule(allocator, &mod, .native);
+    var compiled = try jit.HostBackend.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
 
     var arena = try jit.JitArena.load(allocator, &compiled);
@@ -731,6 +731,14 @@ test "4. Live Signed Mach-O executable: codesign --verify --strict + memchr + SV
     try verifySignedChild(&compiled, 0, "blaze_macho_live_test", "BLAZE_OK\n", 42);
 }
 
+// Keep inspecting the ARM encoding on every host, but only execute host instructions.
+fn runCheckedImage(mod: *const Module, arm: *const aarch64.CompiledModule) !jit.JitArena {
+    if (@import("builtin").cpu.arch == .aarch64) return jit.JitArena.load(testing.allocator, arm);
+    var host = try jit.HostBackend.compileModule(testing.allocator, mod, .native);
+    defer host.deinit(testing.allocator);
+    return jit.JitArena.load(testing.allocator, &host);
+}
+
 fn verifySignedChild(compiled: *aarch64.CompiledModule, entry: ssa.FnId, comptime name: []const u8, stdout: []const u8, code: u8) !void {
     const allocator = testing.allocator;
     const io = testing.io;
@@ -738,6 +746,16 @@ fn verifySignedChild(compiled: *aarch64.CompiledModule, entry: ssa.FnId, comptim
     try macho.writeExecutableFile(allocator, io, out_path, compiled, entry, name);
     defer std.Io.Dir.deleteFileAbsolute(io, out_path) catch {};
 
+    if (@import("builtin").os.tag != .macos) {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, out_path, allocator, .limited(16 * 1024 * 1024));
+        defer allocator.free(bytes);
+        try testing.expectEqualSlices(u8, "\xcf\xfa\xed\xfe", bytes[0..4]);
+        // Materialization relocates globals and externs before signing.
+        const expected = try macho.emitExecutable(allocator, compiled, entry, name);
+        defer allocator.free(expected);
+        try testing.expectEqualSlices(u8, expected, bytes);
+        return;
+    }
     // 1. Verify Apple `codesign --verify --strict` passes!
     const cs_res = try std.process.run(allocator, io, .{
         .argv = &.{ "codesign", "--verify", "--strict", out_path },
@@ -853,7 +871,7 @@ test "non-RPO fallthrough to dominating header consumes fuel and preserves live 
     try b.ret(sum);
     const id = try mod.addFunction(a, try b.finish());
     try opt.validateModule(a, &mod);
-    var native = try aarch64.compileModule(a, &mod, .native);
+    var native = try jit.HostBackend.compileModule(a, &mod, .native);
     defer native.deinit(a);
     var arena = try jit.JitArena.load(a, &native);
     defer arena.deinit();
@@ -904,7 +922,7 @@ test "division guards trap only for potentially zero divisors" {
             }
             try testing.expectEqual(@as(usize, if (known_nonzero) 0 else 3), guards);
             if (mode == .native) {
-                var arena = try jit.JitArena.load(a, &compiled);
+                var arena = try runCheckedImage(&mod, &compiled);
                 defer arena.deinit();
                 try testing.expectEqual(@as(u64, 8), try arena.call2(id, 11, 3));
             }
@@ -1107,7 +1125,7 @@ fn loadTestModule(mod: *Module) !jit.JitArena {
     try opt.validateModule(allocator, mod);
     _ = try opt.optimizeModule(allocator, mod);
     try opt.validateModule(allocator, mod);
-    var compiled = try aarch64.compileModule(allocator, mod, .native);
+    var compiled = try jit.HostBackend.compileModule(allocator, mod, .native);
     defer compiled.deinit(allocator);
     return jit.JitArena.load(allocator, &compiled);
 }
@@ -1160,7 +1178,7 @@ test "MAP_JIT Darwin close(-1) returns negative EBADF" {
     var b = try testBuilder("close_invalid", &.{});
     defer b.deinit();
     const fd = try b.constU64(std.math.maxInt(u64));
-    try b.ret(try b.syscall(6, &.{fd}));
+    try b.ret(try b.syscall(if (@import("builtin").os.tag == .linux) @backingInt(std.os.linux.SYS.close) else 6, &.{fd}));
     const id = try mod.addFunction(testing.allocator, try b.finish());
     var arena = try loadTestModule(&mod);
     defer arena.deinit();
@@ -1202,8 +1220,7 @@ test "MAP_JIT slot-relative signed vtable dispatch swaps indirect arguments" {
 
 fn loadTestEntryPoints(mod: *Module) !jit.JitArena {
     if (!jit.test_supported) return error.SkipZigTest;
-    const backend = if (@import("builtin").cpu.arch == .x86_64) @import("codegen/x86_64.zig") else aarch64;
-    var code = try backend.compileModule(testing.allocator, mod, .native);
+    var code = try jit.HostBackend.compileModule(testing.allocator, mod, .native);
     defer code.deinit(testing.allocator);
     return jit.JitArena.load(testing.allocator, &code);
 }
@@ -1254,8 +1271,7 @@ test "native JIT links referenced externs only and reports the missing symbol" {
     const abs = try b.externAddr(try mod.internExternSym(a, "labs"));
     try b.ret(try b.callIndirect(abs, .u64, &.{try b.param(0)}));
     const id = try mod.addFunction(a, try b.finish());
-    const backend = if (@import("builtin").cpu.arch == .x86_64) @import("codegen/x86_64.zig") else aarch64;
-    var code = try backend.compileModule(a, &mod, .native);
+    var code = try jit.HostBackend.compileModule(a, &mod, .native);
     defer code.deinit(a);
     var links = jit.JitArena.NativeLinks{};
     var arena = try links.load(a, &code);
@@ -1277,7 +1293,7 @@ test "libSystem sysconf and getpid via MAP_JIT and signed Mach-O" {
     b.switchToBlock(entry);
     try b.sealBlock(entry);
     const sysconf = try b.externAddr(try mod.internExternSym(allocator, "sysconf"));
-    const limit = try b.callIndirect(sysconf, .u64, &.{try b.constU64(72)}); // _SC_HOST_NAME_MAX
+    const limit = try b.callIndirect(sysconf, .u64, &.{try b.constU64(if (@import("builtin").os.tag == .linux) 180 else 72)}); // _SC_HOST_NAME_MAX
     const getpid = try b.externAddr(try mod.internExternSym(allocator, "getpid"));
     const pid = try b.callIndirect(getpid, .u32, &.{});
     const zero = try b.constU64(0);
@@ -1304,7 +1320,7 @@ test "libSystem sysconf and getpid via MAP_JIT and signed Mach-O" {
     try opt.validateModule(allocator, &mod);
     var compiled = try aarch64.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
-    var arena = try jit.JitArena.load(allocator, &compiled);
+    var arena = try runCheckedImage(&mod, &compiled);
     defer arena.deinit();
     try testing.expectEqual(@as(u64, 42), try arena.call0(probe));
     try verifySignedChild(&compiled, main, "blaze_macho_libsystem", msg, 42);
@@ -1349,7 +1365,7 @@ test "MAP_JIT memchr masks the needle and finds the first match across NEON and 
     var compiled = try aarch64.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
     try testing.expectEqual(@as(usize, 2), std.mem.countScalar(u32, compiled.words.items, 0x6e24_8c00));
-    var arena = try jit.JitArena.load(allocator, &compiled);
+    var arena = try runCheckedImage(&mod, &compiled);
     defer arena.deinit();
     const scan = try arena.getFn(*const fn ([*]const u8, u64, usize) callconv(.c) usize, 0);
     const storage = try allocator.alloc(u8, 256 * 1024);
@@ -1428,7 +1444,7 @@ test "native loop spills cold outer values but keeps the hot recurrence in regis
         }
         break;
     } else return error.MissingBackedge;
-    var arena = try jit.JitArena.load(a, &native);
+    var arena = try runCheckedImage(&mod, &native);
     defer arena.deinit();
     for ([_]u64{ 0, 1, 7, 100 }) |k|
         try testing.expectEqual(32 * k + 528 + k * (k + 1) / 2, try arena.call1(id, k));
@@ -1552,7 +1568,7 @@ test "SWAR byteEqMask64 and shrn4 preserve independent little-endian lanes" {
         try testing.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .shl));
     }
     try opt.validateModule(a, &mod);
-    var compiled = try aarch64.compileModule(a, &mod, .native);
+    var compiled = try jit.HostBackend.compileModule(a, &mod, .native);
     defer compiled.deinit(a);
     var arena = try jit.JitArena.load(a, &compiled);
     defer arena.deinit();
@@ -1607,7 +1623,7 @@ test "MAP_JIT native signed and unsigned compare branches and CBZ fall through o
             branches += 1;
         }
         try testing.expectEqual(@as(usize, 1), branches);
-        var arena = try jit.JitArena.load(a, &compiled);
+        var arena = try runCheckedImage(&mod, &compiled);
         defer arena.deinit();
         for (fusionEdges) |l| {
             for (fusionEdges) |r| {
@@ -1645,7 +1661,7 @@ test "MAP_JIT native CMP feeds CSEL and CSETM directly and STR uses XZR" {
         if (w & 0xffff_ffe0 == enc.csetm(0, .cc)) seen |= 4;
     }
     try testing.expectEqual(@as(u3, 7), seen);
-    var arena = try jit.JitArena.load(a, &compiled);
+    var arena = try runCheckedImage(&mod, &compiled);
     defer arena.deinit();
     for (fusionEdges) |l| {
         for (fusionEdges) |r| {
@@ -1683,7 +1699,7 @@ test "MAP_JIT native scaled register and unaligned immediate addressing exchange
         if (w & 0xffff_fc00 == enc.stur(0, 0, 3)) seen |= 8;
     }
     try testing.expectEqual(@as(u4, 15), seen);
-    var arena = try jit.JitArena.load(a, &compiled);
+    var arena = try runCheckedImage(&mod, &compiled);
     defer arena.deinit();
     for (2..6) |i| {
         var bytes: [48]u8 align(8) = undefined;
@@ -1941,7 +1957,7 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         try opt.validateModule(a, &mod);
         var baseline = try aarch64.compileModule(a, &mod, .native);
         defer baseline.deinit(a);
-        var before = try jit.JitArena.load(a, &baseline);
+        var before = try runCheckedImage(&mod, &baseline);
         defer before.deinit();
         f.insts.items(.op)[bound] = .cmp_ult;
         _ = try opt.optimizeModule(a, &mod);
@@ -1953,7 +1969,7 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         for (optimized.words.items) |word| {
             if (word & 0xffc00000 == 0x3dc00000) break;
         } else return error.MissingVectorLoad;
-        var after = try jit.JitArena.load(a, &optimized);
+        var after = try runCheckedImage(&mod, &optimized);
         defer after.deinit();
         const loops = [_]Loop{ try before.getFn(Loop, 0), try after.getFn(Loop, 0) };
         for (data, 0..) |*v, index| v.* = if (index % 7 == 3) 'z' else 255;
@@ -2048,7 +2064,7 @@ test "MAP_JIT OOD byte fill preserves canaries and paired loads count equal lane
             if (word & 0xffc00000 == opcode) break;
         } else return error.MissingVectorMemoryOperation;
     }
-    var arena = try jit.JitArena.load(a, &compiled);
+    var arena = try runCheckedImage(&mod, &compiled);
     defer arena.deinit();
     const paint = try arena.getFn(*const fn ([*]u8, u64, usize) callconv(.c) usize, 0);
     const equal = try arena.getFn(*const fn ([*]const u8, [*]const u8, usize) callconv(.c) usize, 1);

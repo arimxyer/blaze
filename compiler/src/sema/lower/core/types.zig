@@ -189,7 +189,7 @@ pub const LoweredTest = struct {
     ignored: bool,
 };
 
-pub const Helper = enum { volatile8, volatile32, volatile64, path_separator, thread_sleep, thread_yield, spawn_process, wait_process, env_var, utf8_error, str_boundary, replace_str, chars, lowercase, repeat, vec_reserve_elem, capture, file_open, fd_is_terminal, file_metadata, buf_read, fd_read_to_end, fs_read, fs_write, fd_write_all, fs_metadata, fs_symlink_metadata, fs_canonicalize, fs_read_dir, fmt_u64, fmt_i64, bstr_escape, bstr_unescape, memrchr, memchr_count, udiv128, box_alloc, box_free, args_next, f64_exp };
+pub const Helper = enum { volatile8, volatile32, volatile64, path_separator, thread_sleep, thread_yield, spawn_process, wait_process, env_var, utf8_error, str_boundary, replace_str, chars, lowercase, repeat, vec_reserve_elem, capture, file_open, fd_is_terminal, file_metadata, buf_read, fd_read_to_end, fs_read, fs_write, fd_write_all, fs_metadata, fs_symlink_metadata, fs_canonicalize, fs_read_dir, linux_remove_tree, fmt_u64, fmt_i64, bstr_escape, bstr_unescape, memrchr, memchr_count, udiv128, box_alloc, box_free, args_next, f64_exp };
 
 pub const VtableKey = struct { concrete_ty: TypeId, trait_ty: TypeId };
 

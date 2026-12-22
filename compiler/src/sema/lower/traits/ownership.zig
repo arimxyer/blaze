@@ -375,10 +375,12 @@ pub fn dropValue(self: *FnLowerer, value: Val) anyerror!void {
     }
     // Closing a pipe before wait allows the peer to observe EOF or EPIPE.
     if (self.tctx.hostType(.Command) == ty) return self.dropCommand(value.val);
-    if (self.tctx.hostType(.Stdio) == ty or self.tctx.hostType(.File) == ty) return runtime_helpers.closeOwned(b, value.val, 0);
+    const file_abi = runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env);
+    if (self.tctx.hostType(.Stdio) == ty or self.tctx.hostType(.File) == ty) return runtime_helpers.closeOwned(b, value.val, 0, file_abi);
     inline for ([_]resolve.HostType{ .OwnedFd, .ChildStdin, .ChildStdout, .ChildStderr }) |owned| {
         if (self.tctx.hostType(owned) == ty) {
-            _ = try self.b.syscall(runtime_helpers.DARWIN_SYS_CLOSE, &.{try self.b.load32(value.val, 0)});
+            _ = try self.b.syscall(file_abi.nr(.close, runtime_helpers.DARWIN_SYS_CLOSE), &.{try self.b.load32(value.val, 0)});
+            try self.b.store32(value.val, try self.b.constU64(std.math.maxInt(u32)), 0);
             return;
         }
     }

@@ -123,8 +123,8 @@ pub fn targetFeatures() !void {
     for (ast.rootItems(), [_]bool{ true, false, true, false }) |node, disabled|
         try testing.expectEqual(disabled, ast.cfg_disabled_nodes.contains(node));
 
-    // The default workspace targets macOS/aarch64 without optional features.
-    var ws = try Workspace.loadFromSource(gpa, "example", src);
+    // Keep this Darwin cfg fixture independent of the native workspace target.
+    var ws = try Workspace.loadFromSourceWithOptions(gpa, testing.io, "example", src, .{ .target = "aarch64-apple-darwin" });
     defer ws.deinit(gpa);
     try testing.expectEqual(0, ws.totalParseErrors());
     var out = try resolve.resolveWorkspace(gpa, &ws);

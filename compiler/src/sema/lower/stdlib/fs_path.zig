@@ -110,6 +110,7 @@ pub const PathMutation = enum { create_dir, create_dir_all, remove_file, rename 
 
 pub fn mutatePaths(self: *FnLowerer, op: PathMutation, paths: []const Val) !Val {
     const b = &self.b;
+    const abi = runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env);
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
     const done = try b.createBlock();
@@ -118,14 +119,14 @@ pub fn mutatePaths(self: *FnLowerer, op: PathMutation, paths: []const Val) !Val 
     // Validate both rename operands before invoking the kernel. In particular
     // an embedded NUL must never turn an unlink into deletion of a prefix.
     for (paths, 0..) |path, index| {
-        const buf = try self.emitEntryAlloca(1024, 8);
+        const buf = try self.emitEntryAlloca(abi.pathMax(), 8);
         buffers[index] = buf;
         const init = try b.createBlock();
         const head = try b.createBlock();
         const copy = try b.createBlock();
         const ready = try b.createBlock();
-        try b.writeVar(rc, b.current_block, try b.sub(zero, try b.constU64(63))); // ENAMETOOLONG
-        try b.branch(try b.cmp(.cmp_ult, path.len, try b.constU64(1024)), init, done);
+        try b.writeVar(rc, b.current_block, try b.sub(zero, try b.constU64(abi.nameTooLong())));
+        try b.branch(try b.cmp(.cmp_ult, path.len, try b.constU64(abi.pathMax())), init, done);
         try enter(b, init);
         const cursor = try self.iteratorCounter();
         try b.writeVar(rc, init, try b.sub(zero, try b.constU64(22))); // EINVAL
@@ -161,7 +162,7 @@ pub fn mutatePaths(self: *FnLowerer, op: PathMutation, paths: []const Val) !Val 
         try b.branch(try b.bitOr(end, try b.cmp(.cmp_eq, ch, slash)), mkdir, advance);
         try enter(b, mkdir);
         try b.store8(ptr, zero, 0);
-        const n = try b.syscall(136, &.{ path, try b.constU64(0o777) });
+        const n = try b.syscall(abi.nr(.mkdir, 136), &.{ path, try b.constU64(0o777) });
         try b.store8(ptr, ch, 0);
         const exists = try b.cmp(.cmp_eq, n, try b.sub(zero, try b.constU64(17)));
         const status = try b.select(.u64, exists, zero, n);
@@ -173,9 +174,9 @@ pub fn mutatePaths(self: *FnLowerer, op: PathMutation, paths: []const Val) !Val 
         try b.sealBlock(head);
     } else {
         const n = switch (op) {
-            .create_dir => try b.syscall(136, &.{ path, try b.constU64(0o777) }),
-            .remove_file => try b.syscall(10, &.{path}),
-            .rename => try b.syscall(128, &.{ path, buffers[1] }),
+            .create_dir => try b.syscall(abi.nr(.mkdir, 136), &.{ path, try b.constU64(0o777) }),
+            .remove_file => try b.syscall(abi.nr(.unlink, 10), &.{path}),
+            .rename => try b.syscall(abi.nr(.rename, 128), &.{ path, buffers[1] }),
             .create_dir_all => unreachable,
         };
         try b.writeVar(rc, b.current_block, n);
@@ -227,6 +228,7 @@ pub fn fsMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const Nod
     if (try netMethod(self, recv, name, args)) |v| return v;
     if (try systemTimeMethod(self, recv, name, args)) |v| return v;
     const ty = self.tctx.derefAll(recv.ty);
+    const abi = runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env);
     if (ty >= self.tctx.types.len) return null;
     if (self.tctx.hostType(.OpenOptions) == ty and args.len == 1)
         return self.openOptionsMethod(try self.loadThroughRefs(recv), name, args[0]);
@@ -238,7 +240,7 @@ pub fn fsMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const Nod
     if (self.tctx.hostType(.File) == ty and args.len == 1 and std.mem.eql(u8, name, "seek")) {
         const pos = try seekPosition(self, args[0]);
         const fd = try self.b.load64((try self.loadThroughRefs(recv)).val, 0);
-        const rc = try self.b.syscall(199, &.{ fd, pos.offset, pos.whence });
+        const rc = try self.b.syscall(abi.nr(.lseek, 199), &.{ fd, pos.offset, pos.whence });
         const result = try self.tctx.internResult(self.gpa, typeck.TY_U64, try self.tctx.internIoError(self.gpa));
         return try self.fdSyscallResult(result, rc);
     }
@@ -250,9 +252,16 @@ pub fn fsMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const Nod
             const handle = try self.loadThroughRefs(recv);
             const raw = try self.emitLoadTyped(handle.val, 0, typeck.TY_I32);
             switch (method) {
-                .as_raw_fd, .into_raw_fd => return raw,
+                .as_raw_fd => return raw,
+                .into_raw_fd => {
+                    if (self.tctx.hostType(.File) == ty)
+                        try self.b.store64(handle.val, try self.b.constU64(std.math.maxInt(u64)), 0)
+                    else
+                        try self.b.store32(handle.val, try self.b.constU64(std.math.maxInt(u32)), 0);
+                    return raw;
+                },
                 .as_fd => return try self.wrapFd(result, raw.val),
-                .try_clone_to_owned => return try self.fdSyscallResult(result, try runtime_helpers.cloneFd(&self.b, raw.val)),
+                .try_clone_to_owned => return try self.fdSyscallResult(result, try runtime_helpers.cloneFd(&self.b, raw.val, abi)),
             }
         }
         if (tag == .read_dir_ty and std.mem.eql(u8, name, "next")) return try self.readDirNext(recv);
@@ -264,11 +273,11 @@ pub fn fsMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const Nod
             const b = &self.b;
             const fd = try b.load64((try self.loadThroughRefs(recv)).val, 0);
             const result = try self.tctx.internResult(self.gpa, if (op == .try_clone) ty else typeck.TY_VOID, try self.tctx.internIoError(self.gpa));
-            // Darwin flock flags. A cloned fd occupies the complete File payload.
+            // Both targets share LOCK_* flags. File stores a full-width fd.
             const flags: u64 = switch (op) {
-                .try_clone => return try self.fdSyscallResult(result, try runtime_helpers.cloneFd(b, fd)),
-                .sync_data => return try self.fdSyscallResult(result, try b.syscall(187, &.{fd})),
-                .sync_all => return try self.fdSyscallResult(result, try b.syscall(95, &.{fd})),
+                .try_clone => return try self.fdSyscallResult(result, try runtime_helpers.cloneFd(b, fd, abi)),
+                .sync_data => return try self.fdSyscallResult(result, try b.syscall(abi.nr(.fdatasync, 187), &.{fd})),
+                .sync_all => return try self.fdSyscallResult(result, try b.syscall(abi.nr(.fsync, 95), &.{fd})),
                 .lock_shared => 1,
                 .lock => 2,
                 .try_lock_shared => 1 | 4,
@@ -279,7 +288,7 @@ pub fn fsMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const Nod
             const done = try b.createBlock();
             try b.jump(attempt);
             b.switchToBlock(attempt);
-            const rc = try b.syscall(131, &.{ fd, try b.constU64(flags) });
+            const rc = try b.syscall(abi.nr(.flock, 131), &.{ fd, try b.constU64(flags) });
             const eintr = try b.sub(try b.constU64(0), try b.constU64(interrupted_code));
             try b.branch(try b.cmp(.cmp_eq, rc, eintr), attempt, done);
             try b.sealBlock(attempt);
@@ -310,7 +319,8 @@ pub fn fsMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const Nod
                     const sec = try b.load64(metadata.val, @backingInt(field));
                     const slot = try self.emitEntryAlloca(self.tctx.layoutOf(result_ty).size, 8);
                     try b.store64(slot, missing, 0);
-                    try b.store64(slot, try b.select(.u64, missing, try b.constU64(45), sec), 8); // ErrorKind::Unsupported
+                    const unsupported = @import("io.zig").io_kind_tag | abi.errno(.OPNOTSUPP, 45);
+                    try b.store64(slot, try b.select(.u64, missing, try b.constU64(unsupported), sec), 8);
                     try b.store64(slot, ns, 16);
                     return Val{ .kind = .agg_ptr, .ty = result_ty, .val = slot };
                 }

@@ -278,11 +278,12 @@ pub fn lowerFdRead(self: *FnLowerer, reader: Val, buffer_node: NodeIndex, to_end
 pub fn fdReadBuffer(self: *FnLowerer, fd: ValueId, buffer: Val) !Val {
     // Keep short reads, EOF and EINTR distinct.
     const count = try runtime_helpers.ioChunk(&self.b, buffer.len);
-    const n = try self.b.syscall(runtime_helpers.DARWIN_SYS_READ, &.{ fd, buffer.val, count });
+    const abi = runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env);
+    const n = try self.b.syscall(abi.nr(.read, runtime_helpers.DARWIN_SYS_READ), &.{ fd, buffer.val, count });
     return self.fdSyscallResult(try self.tctx.internResult(self.gpa, typeck.TY_USIZE, try self.tctx.internIoError(self.gpa)), n);
 }
 
-// Darwin returns a nonnegative fd or count on success and negative errno on failure.
+// Both syscall paths return a nonnegative fd or count on success and negative errno on failure.
 pub fn fdSyscallResult(self: *FnLowerer, result_ty: TypeId, n: ValueId) !Val {
     const zero = try self.b.constU64(0);
     const failed = try self.b.cmp(.cmp_lt, n, zero);
@@ -307,8 +308,9 @@ pub fn lowerFsRead(self: *FnLowerer, path: Val, as_string: bool) !Val {
         const valid = try self.b.call(try ensureValidateUtf8Fn(self.gpa, self.out), .u64, &.{ ptr, len });
         const invalid = try self.b.cmp(.cmp_eq, valid, try self.b.constU64(0));
         try self.b.store64(slot, invalid, 0);
-        // Darwin EILSEQ.
-        try self.b.store64(slot, try self.b.select(.u64, invalid, try self.b.constU64(92), ptr), 8);
+        const abi = runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env);
+        const eilseq = try self.b.constU64(if (abi == .linux_x86_64) 84 else 92);
+        try self.b.store64(slot, try self.b.select(.u64, invalid, eilseq, ptr), 8);
         try self.b.jump(done);
         try enter(&self.b, done);
     }

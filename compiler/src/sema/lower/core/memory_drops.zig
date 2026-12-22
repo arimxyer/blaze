@@ -159,7 +159,7 @@ pub fn emitStoreTyped(self: *FnLowerer, ptr: ValueId, offset: u32, ty: TypeId, i
         if (dst == val.val) return;
         for (self.held_locks.items) |held| {
             if (held.slot == dst) {
-                if (held.file_offset) |off| try runtime_helpers.closeOwned(&self.b, dst, off);
+                if (held.file_offset) |off| try runtime_helpers.closeOwned(&self.b, dst, off, runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env));
             }
         }
         try self.emitCopyBytes(dst, val.val, layout.size);
@@ -197,47 +197,49 @@ pub fn toScalar(self: *FnLowerer, v: Val) !ValueId {
 
 pub fn helper(self: *FnLowerer, which: Helper) anyerror!FnId {
     if (self.out.helpers.get(which)) |id| return id;
+    const file_abi = runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env);
     const func = try switch (which) {
         .vec_reserve_elem => runtime_helpers.emitVecReserveElem(self.gpa, try self.helper(.box_alloc), try self.helper(.box_free)),
-        .capture => runtime_helpers.emitCapture(self.gpa, try ensureVecReserveFn(self.gpa, self.out)),
-        .fs_read => runtime_helpers.emitFsRead(self.gpa, try ensureVecReserveFn(self.gpa, self.out)),
-        .fs_write => runtime_helpers.emitFsWrite(self.gpa),
-        .file_open => runtime_helpers.emitFileOpen(self.gpa, .forTarget(&self.ast().cfg_env)),
-        .fd_is_terminal => runtime_helpers.emitFdIsTerminal(self.gpa),
+        .capture => runtime_helpers.emitCapture(self.gpa, try ensureVecReserveFn(self.gpa, self.out, file_abi), file_abi),
+        .fs_read => runtime_helpers.emitFsRead(self.gpa, try ensureVecReserveFn(self.gpa, self.out, file_abi), file_abi),
+        .fs_write => runtime_helpers.emitFsWrite(self.gpa, file_abi),
+        .file_open => runtime_helpers.emitFileOpen(self.gpa, file_abi),
+        .fd_is_terminal => runtime_helpers.emitFdIsTerminal(self.gpa, file_abi),
         .path_separator => runtime_helpers.emitPathSeparator(self.gpa),
         .volatile8 => runtime_helpers.emitVolatileCopy(self.gpa, 1),
         .volatile32 => runtime_helpers.emitVolatileCopy(self.gpa, 4),
         .volatile64 => runtime_helpers.emitVolatileCopy(self.gpa, 8),
-        .thread_sleep => runtime_helpers.emitThreadSleep(self.gpa),
-        .thread_yield => runtime_helpers.emitThreadYield(self.gpa),
-        .buf_read => runtime_helpers.emitBufRead(self.gpa, try ensureVecExtendFn(self.gpa, self.out), try ensureValidateUtf8Fn(self.gpa, self.out)),
-        .fd_read_to_end => runtime_helpers.emitFdReadToEnd(self.gpa, try ensureVecReserveFn(self.gpa, self.out)),
-        .fd_write_all => runtime_helpers.emitFdWriteAll(self.gpa),
-        .fs_metadata => runtime_helpers.emitFsMetadata(self.gpa, .path, .forTarget(&self.ast().cfg_env)),
-        .fs_symlink_metadata => runtime_helpers.emitFsMetadata(self.gpa, .link, .forTarget(&self.ast().cfg_env)),
-        .file_metadata => runtime_helpers.emitFsMetadata(self.gpa, .fd, .forTarget(&self.ast().cfg_env)),
-        .fs_canonicalize => runtime_helpers.emitFsCanonicalize(self.gpa, try ensureVecExtendFn(self.gpa, self.out)),
-        .fs_read_dir => runtime_helpers.emitFsReadDir(self.gpa, try self.helper(.vec_reserve_elem), try ensureVecReserveFn(self.gpa, self.out)),
-        .fmt_u64 => runtime_helpers.emitFmtU64(self.gpa, try ensureVecPushFn(self.gpa, self.out)),
-        .fmt_i64 => runtime_helpers.emitFmtI64(self.gpa, try self.helper(.fmt_u64), try ensureVecPushFn(self.gpa, self.out)),
+        .thread_sleep => runtime_helpers.emitThreadSleep(self.gpa, file_abi),
+        .thread_yield => runtime_helpers.emitThreadYield(self.gpa, file_abi),
+        .buf_read => runtime_helpers.emitBufRead(self.gpa, try ensureVecExtendFn(self.gpa, self.out, file_abi), try ensureValidateUtf8Fn(self.gpa, self.out), file_abi),
+        .fd_read_to_end => runtime_helpers.emitFdReadToEnd(self.gpa, try ensureVecReserveFn(self.gpa, self.out, file_abi), file_abi),
+        .fd_write_all => runtime_helpers.emitFdWriteAll(self.gpa, file_abi),
+        .fs_metadata => runtime_helpers.emitFsMetadata(self.gpa, .path, file_abi),
+        .fs_symlink_metadata => runtime_helpers.emitFsMetadata(self.gpa, .link, file_abi),
+        .file_metadata => runtime_helpers.emitFsMetadata(self.gpa, .fd, file_abi),
+        .fs_canonicalize => runtime_helpers.emitFsCanonicalize(self.gpa, try ensureVecExtendFn(self.gpa, self.out, file_abi), file_abi, &self.out.module),
+        .fs_read_dir => runtime_helpers.emitFsReadDir(self.gpa, try self.helper(.vec_reserve_elem), try ensureVecReserveFn(self.gpa, self.out, file_abi), file_abi),
+        .linux_remove_tree => runtime_helpers.emitLinuxRemoveTree(self.gpa, @intCast(self.out.fn_abis.items.len)),
+        .fmt_u64 => runtime_helpers.emitFmtU64(self.gpa, try ensureVecPushFn(self.gpa, self.out, file_abi)),
+        .fmt_i64 => runtime_helpers.emitFmtI64(self.gpa, try self.helper(.fmt_u64), try ensureVecPushFn(self.gpa, self.out, file_abi)),
         .utf8_error => runtime_helpers.emitUtf8Error(self.gpa),
-        .env_var => runtime_helpers.emitEnvVar(self.gpa, try ensureVecExtendFn(self.gpa, self.out)),
+        .env_var => runtime_helpers.emitEnvVar(self.gpa, try ensureVecExtendFn(self.gpa, self.out, file_abi)),
         .str_boundary => runtime_helpers.emitStrBoundary(self.gpa),
-        .replace_str => runtime_helpers.emitReplace(self.gpa, try ensureVecExtendFn(self.gpa, self.out), try ensureBytesEqFn(self.gpa, self.out)),
+        .replace_str => runtime_helpers.emitReplace(self.gpa, try ensureVecExtendFn(self.gpa, self.out, file_abi), try ensureBytesEqFn(self.gpa, self.out)),
         .chars => runtime_helpers.emitStrChars(self.gpa, try self.helper(.vec_reserve_elem)),
-        .lowercase => runtime_helpers.emitStrLowercase(self.gpa, try ensureVecReserveFn(self.gpa, self.out)),
-        .repeat => runtime_helpers.emitStrRepeat(self.gpa, try ensureVecReserveFn(self.gpa, self.out)),
-        .bstr_escape => runtime_helpers.emitBstrEscape(self.gpa, try ensureVecPushFn(self.gpa, self.out)),
-        .bstr_unescape => runtime_helpers.emitBstrUnescape(self.gpa, try ensureVecPushFn(self.gpa, self.out)),
+        .lowercase => runtime_helpers.emitStrLowercase(self.gpa, try ensureVecReserveFn(self.gpa, self.out, file_abi)),
+        .repeat => runtime_helpers.emitStrRepeat(self.gpa, try ensureVecReserveFn(self.gpa, self.out, file_abi)),
+        .bstr_escape => runtime_helpers.emitBstrEscape(self.gpa, try ensureVecPushFn(self.gpa, self.out, file_abi)),
+        .bstr_unescape => runtime_helpers.emitBstrUnescape(self.gpa, try ensureVecPushFn(self.gpa, self.out, file_abi)),
         .memrchr => runtime_helpers.emitMemrchr(self.gpa),
         .memchr_count => runtime_helpers.emitMemchrCount(self.gpa),
         .udiv128 => runtime_helpers.emitUdiv128(self.gpa),
         .box_alloc => runtime_helpers.emitBoxAlloc(self.gpa),
-        .box_free => runtime_helpers.emitBoxFree(self.gpa),
+        .box_free => runtime_helpers.emitBoxFree(self.gpa, file_abi),
         .f64_exp => runtime_helpers.emitF64Exp(self.gpa),
-        .spawn_process => runtime_helpers.emitSpawn(self.gpa),
-        .wait_process => runtime_helpers.emitWait(self.gpa),
-        .args_next => runtime_helpers.emitArgsNext(self.gpa, try ensureVecReserveFn(self.gpa, self.out)),
+        .spawn_process => runtime_helpers.emitSpawn(self.gpa, file_abi),
+        .wait_process => runtime_helpers.emitWait(self.gpa, file_abi),
+        .args_next => runtime_helpers.emitArgsNext(self.gpa, try ensureVecReserveFn(self.gpa, self.out, file_abi)),
     };
     const id = try appendRuntimeHelper(self.gpa, self.out, func, func.param_count, func.ret_type);
     self.out.helpers.set(which, id);
@@ -474,7 +476,7 @@ pub fn moveFileTail(self: *FnLowerer, val: Val, start: usize) !Val {
 
 pub fn releaseGuard(self: *FnLowerer, index: usize) !void {
     const held = self.held_locks.items[index];
-    if (held.file_offset) |off| return runtime_helpers.closeOwned(&self.b, held.slot, off);
+    if (held.file_offset) |off| return runtime_helpers.closeOwned(&self.b, held.slot, off, runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env));
     if (held.drop_ty != typeck.TY_VOID) {
         const flag = try self.b.load64(held.delta, 0);
         const live = try self.b.cmp(.cmp_ne, flag, try self.b.constU64(0));

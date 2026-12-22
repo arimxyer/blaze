@@ -21,6 +21,25 @@ pub const FileAbi = enum {
         return .darwin;
     }
 
+    pub fn nr(abi: FileAbi, comptime linux_nr: std.os.linux.syscalls.X64, darwin_nr: u32) u32 {
+        return switch (abi) {
+            .linux_x86_64 => @intCast(@backingInt(linux_nr)),
+            .darwin => darwin_nr,
+        };
+    }
+
+    pub fn pathMax(abi: FileAbi) u32 {
+        return if (abi == .linux_x86_64) 4096 else 1024;
+    }
+
+    pub fn nameTooLong(abi: FileAbi) u64 {
+        return if (abi == .linux_x86_64) 36 else 63;
+    }
+
+    pub fn errno(abi: FileAbi, comptime linux_error: std.os.linux.E, darwin_error: u64) u64 {
+        return if (abi == .linux_x86_64) @intCast(@backingInt(linux_error)) else darwin_error;
+    }
+
     const Flags = struct { append: u64, truncate: u64, create: u64, exclusive: u64, cloexec: u64 };
 
     pub fn flags(abi: FileAbi) Flags {
@@ -40,7 +59,7 @@ pub fn ioErr(b: *SsaBuilder, out: ValueId, errno: ValueId) !void {
 /// Copy a validated path into a NUL-terminated stack buffer.
 pub fn copyCPath(b: *SsaBuilder, out: ValueId, path: ValueId, len: ValueId, abi: FileAbi) !ValueId {
     const zero = try b.constU64(0);
-    const buf = try b.stackAlloc(4096, 8);
+    const buf = try b.stackAlloc(abi.pathMax(), 8);
     const too_long = try b.createBlock();
     const valid = try b.createBlock();
     const invalid = try b.createBlock();
@@ -48,9 +67,9 @@ pub fn copyCPath(b: *SsaBuilder, out: ValueId, path: ValueId, len: ValueId, abi:
     const loop = try b.createBlock();
     const copy = try b.createBlock();
     const done = try b.createBlock();
-    try b.branch(try b.cmp(.cmp_ult, len, try b.constU64(4096)), valid, too_long);
+    try b.branch(try b.cmp(.cmp_ult, len, try b.constU64(abi.pathMax())), valid, too_long);
     try enter(b, too_long);
-    try ioErr(b, out, try b.constU64(if (abi == .linux_x86_64) 36 else 63)); // ENAMETOOLONG
+    try ioErr(b, out, try b.constU64(abi.nameTooLong()));
     try enter(b, valid);
     const nul = try b.memchr(path, zero, len);
     try b.branch(try b.cmp(.cmp_ult, nul, len), invalid, init);
@@ -80,8 +99,7 @@ pub fn openPath(b: *SsaBuilder, out: ValueId, access: ValueId, mode: ValueId, ab
     const success = try b.createBlock();
     const zero = try b.constU64(0);
     const flags = try b.bitOr(access, try b.constU64(abi.flags().cloexec));
-    const nr: u32 = if (abi == .linux_x86_64) @backingInt(std.os.linux.syscalls.X64.open) else DARWIN_SYS_OPEN;
-    const fd = try b.syscall(nr, &.{ buf, flags, mode });
+    const fd = try b.syscall(abi.nr(.open, DARWIN_SYS_OPEN), &.{ buf, flags, mode });
     try b.branch(try b.cmp(.cmp_lt, fd, zero), failed, success);
     try enter(b, failed);
     try ioErr(b, out, try b.sub(zero, fd));
@@ -89,10 +107,10 @@ pub fn openPath(b: *SsaBuilder, out: ValueId, access: ValueId, mode: ValueId, ab
     return fd;
 }
 
-pub fn finishIo(b: *SsaBuilder, out: ValueId, fd: ?ValueId) !void {
+pub fn finishIo(b: *SsaBuilder, out: ValueId, fd: ?ValueId, abi: FileAbi) !void {
     const zero = try b.constU64(0);
     if (fd) |owned| {
-        const rc = try b.syscall(DARWIN_SYS_CLOSE, &.{owned});
+        const rc = try b.syscall(abi.nr(.close, DARWIN_SYS_CLOSE), &.{owned});
         const err = try b.createBlock();
         const ok = try b.createBlock();
         try b.branch(try b.cmp(.cmp_lt, rc, zero), err, ok);
@@ -105,19 +123,19 @@ pub fn finishIo(b: *SsaBuilder, out: ValueId, fd: ?ValueId) !void {
 }
 
 /// Duplicate atomically with close-on-exec. Returns the new fd or negative errno.
-pub fn cloneFd(b: *SsaBuilder, fd: ValueId) !ValueId {
-    const f_dupfd_cloexec = try b.constU64(67);
-    return b.syscall(DARWIN_SYS_FCNTL, &.{ fd, f_dupfd_cloexec, try b.constU64(0) });
+pub fn cloneFd(b: *SsaBuilder, fd: ValueId, abi: FileAbi) !ValueId {
+    const f_dupfd_cloexec = try b.constU64(if (abi == .linux_x86_64) std.os.linux.F.DUPFD_CLOEXEC else 67);
+    return b.syscall(abi.nr(.fcntl, DARWIN_SYS_FCNTL), &.{ fd, f_dupfd_cloexec, try b.constU64(0) });
 }
 
-pub fn emitFdIsTerminal(gpa: Allocator) !ssa.Function {
+pub fn emitFdIsTerminal(gpa: Allocator, abi: FileAbi) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_fd_is_terminal", &.{.u64}, .u64);
     defer b.deinit();
     try enter(&b, try b.createBlock());
-    // Darwin arm64 TIOCGETA encodes the 72-byte struct termios size.
-    const tiocgeta = try b.constU64(0x40487413);
-    const termios = try b.stackAlloc(72, 8);
-    const rc = try b.syscall(DARWIN_SYS_IOCTL, &.{ try b.param(0), tiocgeta, termios });
+    // Linux x86-64 TCGETS and Darwin TIOCGETA use different termios layouts.
+    const request = try b.constU64(if (abi == .linux_x86_64) 0x5401 else 0x40487413);
+    const termios = try b.stackAlloc(if (abi == .linux_x86_64) 36 else 72, 8);
+    const rc = try b.syscall(abi.nr(.ioctl, DARWIN_SYS_IOCTL), &.{ try b.param(0), request, termios });
     const zero = try b.constU64(0);
     try b.ret(try b.select(.u64, try b.cmp(.cmp_eq, rc, zero), try b.constU64(1), zero));
     return b.finish();
@@ -143,13 +161,13 @@ pub fn emitFileOpen(gpa: Allocator, abi: FileAbi) !ssa.Function {
     const out = try b.param(0);
     const fd = try openPath(&b, out, try b.param(3), try b.param(4), abi);
     try b.store64(out, fd, 8);
-    try finishIo(&b, out, null);
+    try finishIo(&b, out, null, abi);
     return b.finish();
 }
 
 /// Drain both child pipes concurrently. Reading either pipe to EOF first
 /// can block forever if the other fills up. Returns the first errno or zero.
-pub fn emitCapture(gpa: Allocator, reserve_fn: FnId) !ssa.Function {
+pub fn emitCapture(gpa: Allocator, reserve_fn: FnId, abi: FileAbi) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_capture", &.{ .ptr, .ptr }, .u64);
     defer b.deinit();
     try enter(&b, try b.createBlock());
@@ -161,7 +179,7 @@ pub fn emitCapture(gpa: Allocator, reserve_fn: FnId) !ssa.Function {
     const eintr = try b.constU64(4);
     const err = try b.stackAlloc(8, 8);
     try b.store64(err, zero, 0);
-    // Darwin pollfd { fd: i32, events: i16, revents: i16 }.
+    // Both ABIs use pollfd { fd: i32, events: i16, revents: i16 }.
     const fds = try b.stackAlloc(16, 8);
     inline for (0..2) |i| {
         const offset = 24 + i * 16;
@@ -180,7 +198,7 @@ pub fn emitCapture(gpa: Allocator, reserve_fn: FnId) !ssa.Function {
     const active = try b.bitOr(try b.cmp(.cmp_ne, try b.load32(fds, 0), disabled), try b.cmp(.cmp_ne, try b.load32(fds, 8), disabled));
     try b.branch(active, poll, finish);
     try enter(&b, poll);
-    const count = try b.syscall(230, &.{ fds, try b.constU64(2), try b.constU64(std.math.maxInt(u64)) });
+    const count = try b.syscall(abi.nr(.poll, 230), &.{ fds, try b.constU64(2), try b.constU64(std.math.maxInt(u64)) });
     try b.branch(try b.cmp(.cmp_lt, count, zero), failed, ready);
     try enter(&b, failed);
     const errno = try b.sub(zero, count);
@@ -206,7 +224,7 @@ pub fn emitCapture(gpa: Allocator, reserve_fn: FnId) !ssa.Function {
         _ = try b.call(reserve_fn, .void, &.{ vec, chunk });
         const len = try b.load64(vec, 8);
         const ptr = try b.gep(try b.load64(vec, 0), len, 1);
-        const n = try b.syscall(DARWIN_SYS_READ, &.{ fd, ptr, chunk });
+        const n = try b.syscall(abi.nr(.read, DARWIN_SYS_READ), &.{ fd, ptr, chunk });
         try b.branch(try b.cmp(.cmp_lt, n, zero), fail, advance);
         try enter(&b, fail);
         const read_errno = try b.sub(zero, n);
@@ -219,7 +237,7 @@ pub fn emitCapture(gpa: Allocator, reserve_fn: FnId) !ssa.Function {
         try b.store64(vec, try b.add(len, n), 8);
         try b.branch(try b.cmp(.cmp_eq, n, zero), eof, next);
         try enter(&b, eof);
-        _ = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
+        _ = try b.syscall(abi.nr(.close, DARWIN_SYS_CLOSE), &.{fd});
         try b.store32(fds, disabled, i * 8);
         try b.jump(next);
         try enter(&b, next);
@@ -233,7 +251,7 @@ pub fn emitCapture(gpa: Allocator, reserve_fn: FnId) !ssa.Function {
         const next = try b.createBlock();
         try b.branch(try b.cmp(.cmp_eq, fd, disabled), next, close);
         try enter(&b, close);
-        _ = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
+        _ = try b.syscall(abi.nr(.close, DARWIN_SYS_CLOSE), &.{fd});
         try b.jump(next);
         try enter(&b, next);
     }
@@ -247,15 +265,15 @@ pub fn ioChunk(b: *SsaBuilder, len: ValueId) !ValueId {
     return b.select(.u64, try b.cmp(.cmp_ult, len, max), len, max);
 }
 
-pub fn emitFsWrite(gpa: Allocator) !ssa.Function {
-    return writeAll(gpa, true);
+pub fn emitFsWrite(gpa: Allocator, abi: FileAbi) !ssa.Function {
+    return writeAll(gpa, true, abi);
 }
 
-pub fn emitFdWriteAll(gpa: Allocator) !ssa.Function {
-    return writeAll(gpa, false);
+pub fn emitFdWriteAll(gpa: Allocator, abi: FileAbi) !ssa.Function {
+    return writeAll(gpa, false, abi);
 }
 
-fn writeAll(gpa: Allocator, comptime owned: bool) !ssa.Function {
+fn writeAll(gpa: Allocator, comptime owned: bool, abi: FileAbi) !ssa.Function {
     var b = if (owned)
         try SsaBuilder.init(gpa, "__blaze_fs_write", &.{ .ptr, .ptr, .u64, .ptr, .u64 }, .void)
     else
@@ -265,7 +283,7 @@ fn writeAll(gpa: Allocator, comptime owned: bool) !ssa.Function {
     const out = try b.param(0);
     const ptr = try b.param(if (owned) 3 else 2);
     const len = try b.param(if (owned) 4 else 3);
-    const fd = if (owned) try openPath(&b, out, try b.constU64(0x601), try b.constU64(0o644), .darwin) else try b.param(1);
+    const fd = if (owned) try openPath(&b, out, try b.constU64(1 | abi.flags().create | abi.flags().truncate), try b.constU64(0o666), abi) else try b.param(1);
     const zero = try b.constU64(0);
     const init = try b.createBlock();
     const loop = try b.createBlock();
@@ -280,16 +298,16 @@ fn writeAll(gpa: Allocator, comptime owned: bool) !ssa.Function {
     const off = try b.readVar(1, loop);
     try b.branch(try b.cmp(.cmp_ult, off, len), write, done);
     try enter(&b, write);
-    const n = try b.syscall(DARWIN_SYS_WRITE, &.{ fd, try b.gep(ptr, off, 1), try ioChunk(&b, try b.sub(len, off)) });
+    const n = try b.syscall(abi.nr(.write, DARWIN_SYS_WRITE), &.{ fd, try b.gep(ptr, off, 1), try ioChunk(&b, try b.sub(len, off)) });
     const interrupted = try b.cmp(.cmp_eq, n, try b.sub(zero, try b.constU64(4)));
     try b.writeVar(1, write, try b.select(.u64, interrupted, off, try b.add(off, n)));
     try b.branch(try b.bitOr(interrupted, try b.cmp(.cmp_lt, zero, n)), loop, fail);
     try b.sealBlock(loop);
     try enter(&b, fail);
-    if (owned) _ = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
+    if (owned) _ = try b.syscall(abi.nr(.close, DARWIN_SYS_CLOSE), &.{fd});
     // A zero-byte write on a nonempty slice cannot make progress.
     try ioErr(&b, out, try b.select(.u64, try b.cmp(.cmp_eq, n, zero), try b.constU64(5), try b.sub(zero, n)));
     try enter(&b, done);
-    try finishIo(&b, out, if (owned) fd else null);
+    try finishIo(&b, out, if (owned) fd else null, abi);
     return b.finish();
 }

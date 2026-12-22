@@ -122,8 +122,32 @@ pub fn compare(c: anytype, x: ssa.Inst) !?enc.Cond {
     return cc;
 }
 
+/// SSE2 has no byte table lookup. Compare every index with each table
+/// position and merge the selected byte. Invalid indices select nothing.
+fn byteTable(c: anytype) !void {
+    const a = c.a;
+    const b = c.b;
+    try b.appendSlice(a, "\x66\x0f\xef\xd2"); // pxor xmm2,xmm2
+    try enc.xorReg32(b, a, .r10, .r10);
+    const loop = b.items.len;
+    try b.appendSlice(a, "\x66\x41\x0f\x6e\xda" ++ // movd xmm3,r10d
+        "\x66\x0f\x70\xdb\x00" ++ // pshufd xmm3,xmm3,0
+        "\x66\x0f\x74\xd9" ++ // pcmpeqb xmm3,xmm1
+        "\x66\x0f\x6f\xe0" ++ // movdqa xmm4,xmm0
+        "\x66\x0f\x60\xe4" ++ // punpcklbw xmm4,xmm4
+        "\x66\x0f\x61\xe4" ++ // punpcklwd xmm4,xmm4
+        "\x66\x0f\x70\xe4\x00" ++ // pshufd xmm4,xmm4,0
+        "\x66\x0f\xdb\xe3" ++ // pand xmm4,xmm3
+        "\x66\x0f\xeb\xd4" ++ // por xmm2,xmm4
+        "\x66\x0f\x73\xd8\x01"); // psrldq xmm0,1
+    try enc.addImm64(b, a, .r10, 0x01010101);
+    try enc.cmpImm64(b, a, .r10, 0x10101010);
+    try enc.jccRel8(b, a, .ne, -@as(i8, @intCast(b.items.len + 2 - loop)));
+    try b.appendSlice(a, "\x66\x0f\x6f\xc2"); // movdqa xmm0,xmm2
+}
+
 /// Unaligned 128-bit slots. Load all inputs before storing so the result
-/// may alias either source. XMM0..3 are volatile on SysV and Win64.
+/// may alias either source. XMM0..4 are volatile on SysV and Win64.
 pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
     const a = c.a;
     const b = c.b;
@@ -131,6 +155,8 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
     if (args.len != count) return error.UnsupportedOp;
     try c.read(args[0], .rax);
     switch (op) {
+        .splat => try b.appendSlice(a, from_rax ++
+            "\x66\x0f\x60\xc0\x66\x0f\x61\xc0\x66\x0f\x70\xc0\x00"),
         .vsplat64 => try b.appendSlice(a, from_rax ++ "\x66\x0f\x6c\xc0"), // punpcklqdq
         .vsplat32 => try b.appendSlice(a, from_rax ++ "\x66\x0f\x70\xc0\x00"), // pshufd
         .viota64 => {
@@ -143,8 +169,45 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
             try enc.loadBase64(b, a, .rax, .rax, 0);
             return enc.addReg64(b, a, .rax, .r10);
         },
-        .vload128, .vstore128 => try b.appendSlice(a, "\xf3\x0f\x6f\x00"),
-        .vadd_u64x2, .vadd_u32x4, .vadd_f64x2, .vand128, .vxor128, .vmul_u64x2, .vmla_u32x4, .vmla_f64x2 => {
+        .load, .vload128, .vstore128 => try b.appendSlice(a, "\xf3\x0f\x6f\x00"),
+        .rev16 => try b.appendSlice(a, "\xf3\x0f\x6f\x00" ++
+            "\x66\x0f\x6f\xc8" ++ // movdqa xmm1,xmm0
+            "\x66\x0f\x71\xd0\x08" ++ // psrlw xmm0,8
+            "\x66\x0f\x71\xf1\x08" ++ // psllw xmm1,8
+            "\x66\x0f\xeb\xc1"), // por xmm0,xmm1
+        .max, .min => {
+            try b.appendSlice(a, "\xf3\x0f\x6f\x00");
+            for ([_]u8{ 8, 4, 2, 1 }) |shift| {
+                try b.appendSlice(a, "\x66\x0f\x6f\xc8"); // movdqa xmm1,xmm0
+                try b.appendSlice(a, &.{ 0x66, 0x0f, 0x73, 0xd9, shift }); // psrldq xmm1
+                try b.appendSlice(a, &.{ 0x66, 0x0f, if (op == .max) @as(u8, 0xde) else 0xda, 0xc1 });
+            }
+            try b.appendSlice(a, to_rax);
+            return enc.andImm64(b, a, .rax, 255);
+        },
+        .sum => {
+            try b.appendSlice(a, "\xf3\x0f\x6f\x00" ++
+                "\x66\x0f\xef\xc9" ++ // pxor xmm1,xmm1
+                "\x66\x0f\xf6\xc1" ++ // psadbw xmm0,xmm1
+                "\x66\x0f\x6f\xc8" ++ // movdqa xmm1,xmm0
+                "\x66\x0f\x73\xd9\x08" ++ // psrldq xmm1,8
+                "\x66\x0f\xd4\xc1" ++ to_rax); // paddq xmm0,xmm1
+            return enc.andImm64(b, a, .rax, 255);
+        },
+        .shrn => {
+            if (c.f.insts.items(.op)[args[1]] != .const_u64) return error.UnsupportedOp;
+            const shift = c.f.constValueAt(args[1]);
+            if (shift == 0 or shift > 8) return error.UnsupportedOp;
+            try b.appendSlice(a, "\xf3\x0f\x6f\x00");
+            try b.appendSlice(a, &.{ 0x66, 0x0f, 0x71, 0xd0, @intCast(shift) }); // psrlw xmm0
+            // Mask before PACKUSWB: narrowing truncates, not saturates.
+            try b.appendSlice(a, "\x66\x0f\x75\xc9" ++ // pcmpeqw xmm1,xmm1
+                "\x66\x0f\x71\xd1\x08" ++ // psrlw xmm1,8
+                "\x66\x0f\xdb\xc1" ++ // pand xmm0,xmm1
+                "\x66\x0f\x67\xc0" ++ to_rax); // packuswb xmm0,xmm0
+            return;
+        },
+        .eq, .and_, .or_, .xor, .tbl, .pmax, .vadd_u64x2, .vadd_u32x4, .vadd_f64x2, .vand128, .vxor128, .vmul_u64x2, .vmla_u32x4, .vmla_f64x2 => {
             try b.appendSlice(a, "\xf3\x0f\x6f\x00");
             try c.read(args[1], .rax);
             try b.appendSlice(a, "\xf3\x0f\x6f\x08");
@@ -153,6 +216,20 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
                 try b.appendSlice(a, "\xf3\x0f\x6f\x18"); // movdqu xmm3,[rax]
             }
             try b.appendSlice(a, switch (op) {
+                .eq => "\x66\x0f\x74\xc1",
+                .and_ => "\x66\x0f\xdb\xc1",
+                .or_ => "\x66\x0f\xeb\xc1",
+                .xor => "\x66\x0f\xef\xc1",
+                .tbl => "",
+                // Reduce adjacent byte pairs in each source, mask off
+                // the odd lanes, then concatenate the two eight-byte halves.
+                .pmax => "\x66\x0f\x6f\xd0\x66\x0f\x71\xd2\x08" ++
+                    "\x66\x0f\xde\xc2" ++
+                    "\x66\x0f\x6f\xd9\x66\x0f\x71\xd3\x08" ++
+                    "\x66\x0f\xde\xcb" ++
+                    "\x66\x0f\x75\xd2\x66\x0f\x71\xd2\x08" ++
+                    "\x66\x0f\xdb\xc2\x66\x0f\xdb\xca" ++
+                    "\x66\x0f\x67\xc1",
                 .vadd_u64x2 => "\x66\x0f\xd4\xc1",
                 .vadd_u32x4 => "\x66\x0f\xfe\xc1",
                 .vadd_f64x2 => "\x66\x0f\x58\xc1",
@@ -178,8 +255,8 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
                     "\x66\x0f\x62\xc2\x66\x0f\xfe\xc3",
                 else => unreachable,
             });
+            if (op == .tbl) try byteTable(c);
         },
-        else => return error.UnsupportedOp,
     }
     try c.read(args[count - 1], .rax);
     try b.appendSlice(a, "\xf3\x0f\x7f\x00");

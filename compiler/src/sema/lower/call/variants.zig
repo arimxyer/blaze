@@ -98,7 +98,8 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
         if (std.mem.eql(u8, owner, "Error") and std.mem.eql(u8, module, "io")) {
             const io_ty = try self.tctx.internIoError(self.gpa);
             if (args.len == 0 and site.op == .last_os_error) {
-                const sym = try self.out.module.internExternSym(self.gpa, "__error");
+                const abi = runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env);
+                const sym = try self.out.module.internExternSym(self.gpa, if (abi == .linux_x86_64) "__errno_location" else "__error");
                 const ptr = try emitCall(&self.b, .{ .indirect = try self.b.externAddr(sym) }, .ptr, &.{});
                 const code = try self.b.load32(ptr, 0);
                 return .{ .kind = .scalar, .ty = io_ty, .val = try self.signExtendFromType(code, typeck.TY_I32) };

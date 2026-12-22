@@ -142,7 +142,7 @@ pub const ChannelState = struct {
     pub const disconnected = std.math.maxInt(u64) - 1;
 };
 
-// Darwin pthread mutex and condition occupy the first 64 and 48 bytes.
+// Reserve enough space for pthread mutexes and conditions on Darwin and Linux.
 const ChannelCtrl = struct {
     const cond = 64;
     const data = 112;
@@ -153,12 +153,10 @@ const ChannelCtrl = struct {
     fn invoke(self: *FnLowerer, name: []const u8, args: []const ValueId) !void {
         const b = &self.b;
         const sym = try self.out.module.internExternSym(self.gpa, name);
-        const unfair = std.mem.startsWith(u8, name, "os_unfair_lock_");
-        const rc = try b.callIndirect(try b.externAddr(sym), if (unfair) .void else .u32, args);
-        if (unfair) return;
+        const rc = try b.callIndirect(try b.externAddr(sym), .u32, args);
         const ok = try b.cmp(.cmp_eq, rc, try b.constU64(0));
         if (std.mem.eql(u8, name, "pthread_cond_timedwait")) {
-            const expired = try b.cmp(.cmp_eq, rc, try b.constU64(60)); // Darwin ETIMEDOUT
+            const expired = try b.cmp(.cmp_eq, rc, try b.constU64(if (runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env) == .linux_x86_64) 110 else 60)); // ETIMEDOUT
             try self.emitBoundsCheck(try b.bitOr(ok, expired));
         } else try self.emitBoundsCheck(ok);
     }
@@ -169,11 +167,11 @@ const ChannelCtrl = struct {
         const init = try b.createBlock();
         const release = try b.createBlock();
         const ready = try b.createBlock();
-        try b.branch(try b.load64(queue, 0), ready, slow);
+        try b.branch(try b.atomicLoad(.u64, queue), ready, slow);
         try enter(b, slow);
         const guard = try b.globalAddr(runtime_helpers.MPSC_INIT_LOCK_OFF);
-        try invoke(self, "os_unfair_lock_lock", &.{guard});
-        try b.branch(try b.load64(queue, 0), release, init);
+        try @import("sync.zig").lockInit(self, guard);
+        try b.branch(try b.atomicLoad(.u64, queue), release, init);
         try enter(b, init);
         const ptr = try b.call(try self.helper(.box_alloc), .ptr, &.{try b.constU64(160)});
         const zero = try b.constU64(0);
@@ -181,14 +179,13 @@ const ChannelCtrl = struct {
         try invoke(self, "pthread_cond_init", &.{ try b.gep(ptr, try b.constU64(cond), 1), zero });
         inline for (.{ data, head, len, cap }) |off| try b.store64(ptr, zero, off);
         // Publish the initialized mutex before another thread can observe its address.
-        _ = try b.callIndirect(try b.externAddr(try self.out.module.internExternSym(self.gpa, "OSMemoryBarrier")), .void, &.{});
-        try b.store64(queue, ptr, 0);
+        try b.atomicStore(.u64, queue, ptr);
         try b.jump(release);
         try enter(b, release);
-        try invoke(self, "os_unfair_lock_unlock", &.{guard});
+        try @import("sync.zig").unlockInit(self, guard);
         try b.jump(ready);
         try enter(b, ready);
-        const ctrl = try b.load64(queue, 0);
+        const ctrl = try b.atomicLoad(.u64, queue);
         try invoke(self, "pthread_mutex_lock", &.{ctrl});
         return ctrl;
     }

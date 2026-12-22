@@ -220,6 +220,30 @@ test "lower regression unwind" {
     try runLoweredTests(&ws, "check_", 1);
 }
 
+test "lower regression unwind keeps a drop performed before the panic" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "unwind",
+        \\use std::sync::atomic::{AtomicUsize, Ordering};
+        \\static DROPS: AtomicUsize = AtomicUsize::new(0usize);
+        \\struct Guard;
+        \\impl Drop for Guard {
+        \\    fn drop(&mut self) { DROPS.fetch_add(1usize, Ordering::Relaxed); }
+        \\}
+        \\#[test] fn check_moved() {
+        \\    {
+        \\        let g = Guard;
+        \\        assert!(std::panic::catch_unwind(move || {
+        \\            std::mem::drop(g);
+        \\            panic!("after drop")
+        \\        }).is_err());
+        \\    }
+        \\    assert_eq!(DROPS.load(Ordering::Relaxed), 1usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
 fn collectBrokenTests(limit: u32) !root.LoweredModule {
     const gpa = std.testing.allocator;
     var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "broken",
@@ -291,7 +315,6 @@ test "json-errors emits valid JSONL with kind/symbol/file/line/col/fn_name" {
 
 test "JIT per-test watchdog kills infinite loop test and continues to next test" {
     const jit = @import("../../../codegen/jit.zig");
-    const arm = @import("../../../codegen/aarch64.zig");
     const gpa = std.testing.allocator;
     var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "watchdog",
         \\#[test] fn hangs() { loop {} }
@@ -308,7 +331,7 @@ test "JIT per-test watchdog kills infinite loop test and continues to next test"
     });
     defer out.deinit(gpa);
     try std.testing.expectEqual(2, out.test_fns.items.len);
-    var compiled = try arm.compileModule(gpa, &out.module, .native);
+    var compiled = try jit.HostBackend.compileModule(gpa, &out.module, .native);
     defer compiled.deinit(gpa);
     var arena = try jit.JitArena.load(gpa, &compiled);
     defer arena.deinit();

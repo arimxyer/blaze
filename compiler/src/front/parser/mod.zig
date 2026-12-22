@@ -55,7 +55,7 @@ pub fn parseWithCfg(gpa: Allocator, src: []const u8, tokens: *const TokenList, c
     defer p.scratch.deinit(gpa);
 
     try decls.parseFile(&p);
-    if (ast.summary.macro_call_count != 0) try ast.retainCfg(gpa, cfg_env);
+    try ast.retainCfg(gpa, cfg_env);
     return ast;
 }
 

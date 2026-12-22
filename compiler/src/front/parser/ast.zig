@@ -217,12 +217,28 @@ pub const Ast = struct {
     /// Representation constraints from outer attributes.
     reprs: std.AutoHashMapUnmanaged(NodeIndex, Repr) = .empty,
 
+    /// Borrow a post-parse snapshot. Target values remain live for lowering;
+    /// macro-only inputs are unnecessary when no macro calls remain.
+    pub fn borrowCfg(self: *Ast, env: *const macro.CfgEnv) void {
+        self.cfg_env = env.*;
+        if (self.summary.macro_call_count == 0) {
+            inline for (@typeInfo(macro.CfgEnv).@"struct".field_names) |field| {
+                switch (@TypeOf(@field(self.cfg_env, field))) {
+                    []const []const u8 => @field(self.cfg_env, field) = &.{},
+                    ?[]const u8 => @field(self.cfg_env, field) = null,
+                    else => {},
+                }
+            }
+        }
+    }
+
     pub fn retainCfg(self: *Ast, gpa: Allocator, env: *const macro.CfgEnv) Allocator.Error!void {
+        self.borrowCfg(env);
         self.cfg_storage = std.heap.ArenaAllocator.init(gpa);
         const alloc = self.cfg_storage.?.allocator();
         const defaults = macro.CfgEnv{};
         inline for (@typeInfo(macro.CfgEnv).@"struct".field_names) |field| {
-            const value = @field(env.*, field);
+            const value = @field(self.cfg_env, field);
             @field(self.cfg_env, field) = switch (@TypeOf(value)) {
                 bool => value,
                 []const u8 => if (std.mem.eql(u8, value, @field(defaults, field)))

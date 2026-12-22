@@ -60,7 +60,7 @@ pub fn emitFsMetadata(gpa: Allocator, comptime source: MetadataSource, abi: File
     return b.finish();
 }
 
-fn statx(b: *SsaBuilder, comptime source: MetadataSource, arg: ValueId, stat: ValueId) !ValueId {
+pub fn statx(b: *SsaBuilder, comptime source: MetadataSource, arg: ValueId, stat: ValueId) !ValueId {
     // AT_EMPTY_PATH uses the descriptor itself, including for an unlinked file.
     const dir = if (source == .fd) arg else try b.constU64(@bitCast(@as(i64, linux.AT.FDCWD)));
     const path = if (source == .fd) blk: {
@@ -85,13 +85,15 @@ fn storeStatx(b: *SsaBuilder, out: ValueId, stat: ValueId) !void {
         try b.store64(out, try b.load64(stat, @offsetOf(linux.Statx, @tagName(field))), 8 + @backingInt(field));
     inline for ([_]MetadataField{ .nlink, .uid, .gid, .blksize }) |field|
         try b.store64(out, try b.load32(stat, @offsetOf(linux.Statx, @tagName(field))), 8 + @backingInt(field));
-    // Linux dev_t interleaves the 12-bit major and the low 8 bits of the minor.
+    // Linux dev_t splits both major and minor numbers across the word.
     inline for ([_]MetadataField{ .dev, .rdev }) |field| {
         const major = try b.load32(stat, @offsetOf(linux.Statx, @tagName(field) ++ "_major"));
         const minor = try b.load32(stat, @offsetOf(linux.Statx, @tagName(field) ++ "_minor"));
         const lo = try b.bitAnd(minor, try b.constU64(0xff));
         const hi = try b.shl(try b.sub(minor, lo), try b.constU64(12));
-        const dev = try b.bitOr(try b.shl(major, try b.constU64(8)), try b.bitOr(lo, hi));
+        const major_lo = try b.bitAnd(major, try b.constU64(0xfff));
+        const major_hi = try b.shl(try b.sub(major, major_lo), try b.constU64(32));
+        const dev = try b.bitOr(try b.bitOr(major_hi, try b.shl(major_lo, try b.constU64(8))), try b.bitOr(lo, hi));
         try b.store64(out, dev, 8 + @backingInt(field));
     }
     inline for (.{ MetadataTime.accessed, MetadataTime.modified, MetadataTime.created }, .{ "atime", "mtime", "btime" }) |field, name| {
@@ -139,52 +141,66 @@ fn storeDarwinStat(b: *SsaBuilder, out: ValueId, stat: ValueId) !void {
     }
 }
 
-/// Resolve through the Darwin vnode, then copy its absolute path into an owned PathBuf.
-pub fn emitFsCanonicalize(gpa: Allocator, extend: FnId) !ssa.Function {
+/// Resolve a path, then copy its absolute name into an owned PathBuf.
+pub fn emitFsCanonicalize(gpa: Allocator, extend: FnId, abi: FileAbi, module: *ssa.Module) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_fs_canonicalize", &.{ .ptr, .ptr, .u64 }, .void);
     defer b.deinit();
     try enter(&b, try b.createBlock());
     const out = try b.param(0);
     const zero = try b.constU64(0);
-    const cpath = try copyCPath(&b, out, try b.param(1), try b.param(2), .darwin);
-    // O_EVTONLY avoids opening the object for data reads.
-    const fd = try b.syscall(DARWIN_SYS_OPEN, &.{ cpath, try b.constU64(0x8000), zero });
-    const failed = try b.createBlock();
-    const opened = try b.createBlock();
-    try b.branch(try b.cmp(.cmp_lt, fd, zero), failed, opened);
-    try enter(&b, failed);
-    try ioErr(&b, out, try b.sub(zero, fd));
-    try enter(&b, opened);
-    // F_GETPATH writes a NUL-terminated path of at most MAXPATHLEN bytes.
-    const rc = try b.syscall(DARWIN_SYS_FCNTL, &.{ fd, try b.constU64(50), cpath });
-    const closed = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
-    const status = try b.select(.u64, try b.cmp(.cmp_lt, rc, zero), rc, closed);
-    const err = try b.createBlock();
-    const ok = try b.createBlock();
-    try b.branch(try b.cmp(.cmp_lt, status, zero), err, ok);
-    try enter(&b, err);
-    try ioErr(&b, out, try b.sub(zero, status));
-    try enter(&b, ok);
-    const limit = try b.constU64(1024);
-    const len = try b.memchr(cpath, zero, limit);
+    const cpath = try copyCPath(&b, out, try b.param(1), try b.param(2), abi);
+    const resolved = if (abi == .linux_x86_64) blk: {
+        // Use libc's complete path resolution rather than requiring procfs.
+        // Supplying PATH_MAX storage keeps realpath from allocating.
+        const buffer = try b.stackAlloc(abi.pathMax(), 8);
+        const realpath = try module.internExternSym(gpa, "realpath");
+        const result = try b.callIndirect(try b.externAddr(realpath), .ptr, &.{ cpath, buffer });
+        const failed = try b.createBlock();
+        const success = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, result, zero), failed, success);
+        try enter(&b, failed);
+        const errno = try module.internExternSym(gpa, "__errno_location");
+        const ptr = try b.callIndirect(try b.externAddr(errno), .ptr, &.{});
+        try ioErr(&b, out, try b.load32(ptr, 0));
+        try enter(&b, success);
+        break :blk buffer;
+    } else blk: {
+        // O_EVTONLY avoids requiring data-read permission.
+        const fd = try b.syscall(DARWIN_SYS_OPEN, &.{ cpath, try b.constU64(0x8000 | abi.flags().cloexec), zero });
+        const failed = try b.createBlock();
+        const opened = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_lt, fd, zero), failed, opened);
+        try enter(&b, failed);
+        try ioErr(&b, out, try b.sub(zero, fd));
+        try enter(&b, opened);
+        const rc = try b.syscall(DARWIN_SYS_FCNTL, &.{ fd, try b.constU64(50), cpath }); // F_GETPATH
+        const closed = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
+        const status = try b.select(.u64, try b.cmp(.cmp_lt, rc, zero), rc, closed);
+        const err = try b.createBlock();
+        const ok = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_lt, status, zero), err, ok);
+        try enter(&b, err);
+        try ioErr(&b, out, try b.sub(zero, status));
+        try enter(&b, ok);
+        break :blk cpath;
+    };
+    const limit = try b.constU64(abi.pathMax());
+    const len = try b.memchr(resolved, zero, limit);
     const copy = try b.createBlock();
     const truncated = try b.createBlock();
     try b.branch(try b.cmp(.cmp_ult, len, limit), copy, truncated);
     try enter(&b, truncated);
-    try ioErr(&b, out, try b.constU64(63)); // ENAMETOOLONG
+    try ioErr(&b, out, try b.constU64(abi.nameTooLong()));
     try enter(&b, copy);
     const vec = try b.gep(out, try b.constU64(8), 1);
     inline for (.{ 0, 8, 16 }) |off| try b.store64(vec, zero, off);
-    _ = try b.call(extend, .void, &.{ vec, cpath, len });
-    try finishIo(&b, out, null);
+    _ = try b.call(extend, .void, &.{ vec, resolved, len });
+    try finishIo(&b, out, null, abi);
     return b.finish();
 }
 
-/// `fn __blaze_fs_read_dir(sret: *mut Result<ReadDir, u64>, path_ptr: *const u8, path_len: usize)`
-/// Opens directory via Darwin `SYS_open(O_RDONLY | O_DIRECTORY)`, reads all entries via
-/// `SYS_getdirentries64` (344), skips `.` and `..`, builds `DirEntry` records (48 bytes each:
-/// `{ path_ptr @ 0, path_len @ 8, path_cap @ 16, name_off @ 24, d_type @ 32, d_ino @ 40 }`), and closes `fd`.
-pub fn emitFsReadDir(gpa: Allocator, vec_reserve_elem_fn: FnId, vec_reserve_fn: FnId) !ssa.Function {
+/// Read directory entries into owned DirEntry records, then close the descriptor.
+pub fn emitFsReadDir(gpa: Allocator, vec_reserve_elem_fn: FnId, vec_reserve_fn: FnId, abi: FileAbi) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_fs_read_dir", &.{ .ptr, .ptr, .u64 }, .void);
     defer b.deinit();
     try enter(&b, try b.createBlock());
@@ -193,10 +209,9 @@ pub fn emitFsReadDir(gpa: Allocator, vec_reserve_elem_fn: FnId, vec_reserve_fn: 
     const dir_len = try b.param(2);
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
-    const cpath = try copyCPath(&b, out, dir_ptr, dir_len, .darwin);
-
-    // O_RDONLY | O_DIRECTORY = 0x100000 on Darwin.
-    const fd = try b.syscall(DARWIN_SYS_OPEN, &.{ cpath, try b.constU64(0x100000), zero });
+    const cpath = try copyCPath(&b, out, dir_ptr, dir_len, abi);
+    const directory: u64 = if (abi == .linux_x86_64) 0o200000 else 0x100000;
+    const fd = try b.syscall(abi.nr(.open, DARWIN_SYS_OPEN), &.{ cpath, try b.constU64(directory | abi.flags().cloexec), zero });
     const open_fail = try b.createBlock();
     const open_ok = try b.createBlock();
     try b.branch(try b.cmp(.cmp_lt, fd, zero), open_fail, open_ok);
@@ -247,13 +262,16 @@ pub fn emitFsReadDir(gpa: Allocator, vec_reserve_elem_fn: FnId, vec_reserve_fn: 
 
     try b.jump(read_hdr);
     b.switchToBlock(read_hdr);
-    const nread = try b.syscall(DARWIN_SYS_GETDIRENTRIES64, &.{ fd, buf, try b.constU64(16384), basep });
+    const nread = switch (abi) {
+        .linux_x86_64 => try b.syscall(abi.nr(.getdents64, DARWIN_SYS_GETDIRENTRIES64), &.{ fd, buf, try b.constU64(16384) }),
+        .darwin => try b.syscall(DARWIN_SYS_GETDIRENTRIES64, &.{ fd, buf, try b.constU64(16384), basep }),
+    };
     const neg = try b.cmp(.cmp_lt, nread, zero);
     const check_eof = try b.createBlock();
     try b.branch(neg, read_fail, check_eof);
 
     try enter(&b, read_fail);
-    _ = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
+    _ = try b.syscall(abi.nr(.close, DARWIN_SYS_CLOSE), &.{fd});
     try ioErr(&b, out, try b.sub(zero, nread));
 
     try enter(&b, check_eof);
@@ -269,11 +287,12 @@ pub fn emitFsReadDir(gpa: Allocator, vec_reserve_elem_fn: FnId, vec_reserve_fn: 
     const reclen_lo = try b.load8(ent, 16);
     const reclen_hi = try b.load8(ent, 17);
     const reclen = try b.bitOr(reclen_lo, try b.shl(reclen_hi, try b.constU64(8)));
-    const namlen_lo = try b.load8(ent, 18);
-    const namlen_hi = try b.load8(ent, 19);
-    const namlen = try b.bitOr(namlen_lo, try b.shl(namlen_hi, try b.constU64(8)));
-    const dtype = try b.load8(ent, 20);
-    const name_ptr = try b.gep(ent, try b.constU64(21), 1);
+    const name_ptr = try b.gep(ent, try b.constU64(if (abi == .linux_x86_64) 19 else 21), 1);
+    const namlen = if (abi == .linux_x86_64)
+        try b.memchr(name_ptr, zero, try b.sub(reclen, try b.constU64(19)))
+    else
+        try b.bitOr(try b.load8(ent, 18), try b.shl(try b.load8(ent, 19), try b.constU64(8)));
+    const dtype = try b.load8(ent, if (abi == .linux_x86_64) 18 else 20);
     // Stop on zero reclen to prevent infinite loop.
     try b.branch(try b.cmp(.cmp_eq, reclen, zero), read_hdr, check_dot);
 
@@ -354,6 +373,119 @@ pub fn emitFsReadDir(gpa: Allocator, vec_reserve_elem_fn: FnId, vec_reserve_fn: 
     try b.sealBlock(read_hdr);
 
     try enter(&b, read_done);
-    try finishIo(&b, out, fd);
+    try finishIo(&b, out, fd, abi);
+    return b.finish();
+}
+
+/// Descend only through O_NOFOLLOW directory descriptors. Names stay relative
+/// to their parent descriptor, so replacing an entry with a symlink cannot
+/// redirect traversal. The root accepts a symlink, but not a regular file.
+pub fn emitLinuxRemoveTree(gpa: Allocator, recurse: FnId) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_linux_remove_tree", &.{ .u64, .ptr, .u64 }, .u64);
+    defer b.deinit();
+    try enter(&b, try b.createBlock());
+    const abi = FileAbi.linux_x86_64;
+    const parent = try b.param(0);
+    const path = try b.param(1);
+    const allow_file = try b.param(2);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const flags = try b.constU64(0o200000 | 0o400000 | abi.flags().cloexec); // O_DIRECTORY | O_NOFOLLOW
+    const fd = try b.syscall(abi.nr(.openat, 0), &.{ parent, path, flags, zero });
+    const failed = try b.createBlock();
+    const opened = try b.createBlock();
+    const leaf = try b.createBlock();
+    const inspect = try b.createBlock();
+    const classify = try b.createBlock();
+    const unlink = try b.createBlock();
+    const return_open_error = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_lt, fd, zero), failed, opened);
+    try enter(&b, failed);
+    const not_dir = try b.cmp(.cmp_eq, fd, try b.sub(zero, try b.constU64(20)));
+    const symlink = try b.cmp(.cmp_eq, fd, try b.sub(zero, try b.constU64(40)));
+    try b.branch(try b.bitOr(not_dir, symlink), leaf, return_open_error);
+    try enter(&b, leaf);
+    try b.branch(allow_file, unlink, inspect);
+    try enter(&b, inspect);
+    const stat = try b.stackAlloc(@sizeOf(linux.Statx), 8);
+    const status = try b.syscall(abi.nr(.statx, 0), &.{
+        parent,                                                      path, try b.constU64(linux.AT.SYMLINK_NOFOLLOW),
+        try b.constU64(@as(u32, @bitCast(linux.STATX.BASIC_STATS))), stat,
+    });
+    const stat_error = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_lt, status, zero), stat_error, classify);
+    try enter(&b, stat_error);
+    try b.ret(status);
+    try enter(&b, classify);
+    const mode = try b.bitAnd(try b.load32(stat, @offsetOf(linux.Statx, "mode")), try b.constU64(0xf000));
+    try b.branch(try b.cmp(.cmp_eq, mode, try b.constU64(0xa000)), unlink, return_open_error);
+    try enter(&b, return_open_error);
+    try b.ret(fd);
+    try enter(&b, unlink);
+    try b.ret(try b.syscall(abi.nr(.unlinkat, 0), &.{ parent, path, zero }));
+
+    try enter(&b, opened);
+    const buf = try b.stackAlloc(4096, 8);
+    const result = try b.stackAlloc(8, 8);
+    try b.store64(result, zero, 0);
+    const read = try b.createBlock();
+    const read_fail = try b.createBlock();
+    const check_eof = try b.createBlock();
+    const parse = try b.createBlock();
+    const entry = try b.createBlock();
+    const descend = try b.createBlock();
+    const next = try b.createBlock();
+    const remove = try b.createBlock();
+    const finish = try b.createBlock();
+    try b.jump(read);
+    b.switchToBlock(read);
+    const n = try b.syscall(abi.nr(.getdents64, 0), &.{ fd, buf, try b.constU64(4096) });
+    const interrupted = try b.cmp(.cmp_eq, n, try b.sub(zero, try b.constU64(4)));
+    const checked = try b.createBlock();
+    try b.branch(interrupted, read, checked);
+    try enter(&b, checked);
+    try b.branch(try b.cmp(.cmp_lt, n, zero), read_fail, check_eof);
+    try enter(&b, read_fail);
+    try b.store64(result, n, 0);
+    try b.jump(finish);
+    try enter(&b, check_eof);
+    try b.writeVar(0, check_eof, zero);
+    try b.branch(try b.cmp(.cmp_eq, n, zero), remove, parse);
+    b.switchToBlock(parse);
+    const offset = try b.readVar(0, parse);
+    try b.branch(try b.cmp(.cmp_ult, offset, n), entry, read);
+    try enter(&b, entry);
+    const ent = try b.gep(buf, offset, 1);
+    const reclen = try b.bitOr(try b.load8(ent, 16), try b.shl(try b.load8(ent, 17), try b.constU64(8)));
+    const name = try b.gep(ent, try b.constU64(19), 1);
+    const dot = try b.cmp(.cmp_eq, try b.load8(name, 0), try b.constU64('.'));
+    const single = try b.cmp(.cmp_eq, try b.load8(name, 1), zero);
+    const double = try b.bitAnd(
+        try b.cmp(.cmp_eq, try b.load8(name, 1), try b.constU64('.')),
+        try b.cmp(.cmp_eq, try b.load8(name, 2), zero),
+    );
+    try b.branch(try b.bitAnd(dot, try b.bitOr(single, double)), next, descend);
+    try enter(&b, descend);
+    const rc = try b.call(recurse, .u64, &.{ fd, name, one });
+    // Another remover can remove an entry after getdents64 returned it.
+    const missing = try b.cmp(.cmp_eq, rc, try b.sub(zero, try b.constU64(2)));
+    const success = try b.bitOr(try b.cmp(.cmp_eq, rc, zero), missing);
+    const child_error = try b.createBlock();
+    try b.branch(success, next, child_error);
+    try enter(&b, child_error);
+    try b.store64(result, rc, 0);
+    try b.jump(finish);
+    try enter(&b, next);
+    try b.writeVar(0, next, try b.add(offset, reclen));
+    try b.jump(parse);
+    try b.sealBlock(parse);
+    try b.sealBlock(read);
+    try enter(&b, remove);
+    try b.store64(result, try b.syscall(abi.nr(.unlinkat, 0), &.{ parent, path, try b.constU64(linux.AT.REMOVEDIR) }), 0);
+    try b.jump(finish);
+    try enter(&b, finish);
+    const first = try b.load64(result, 0);
+    const closed = try b.syscall(abi.nr(.close, DARWIN_SYS_CLOSE), &.{fd});
+    try b.ret(try b.select(.u64, try b.cmp(.cmp_lt, first, zero), first, closed));
     return b.finish();
 }

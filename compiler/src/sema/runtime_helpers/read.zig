@@ -12,13 +12,14 @@ const ioErr = @import("io.zig").ioErr;
 const openPath = @import("io.zig").openPath;
 const finishIo = @import("io.zig").finishIo;
 const ioChunk = @import("io.zig").ioChunk;
+const FileAbi = @import("io.zig").FileAbi;
 
-pub fn emitFsRead(gpa: Allocator, vec_reserve_fn: FnId) !ssa.Function {
+pub fn emitFsRead(gpa: Allocator, vec_reserve_fn: FnId, abi: FileAbi) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_fs_read", &.{ .ptr, .ptr, .u64 }, .void);
     defer b.deinit();
     try enter(&b, try b.createBlock());
     const out = try b.param(0);
-    const fd = try openPath(&b, out, try b.constU64(0), try b.constU64(0), .darwin);
+    const fd = try openPath(&b, out, try b.constU64(0), try b.constU64(0), abi);
     const zero = try b.constU64(0);
     const page = try b.constU64(4096);
     const vec = try b.gep(out, try b.constU64(8), 1);
@@ -28,35 +29,38 @@ pub fn emitFsRead(gpa: Allocator, vec_reserve_fn: FnId) !ssa.Function {
             std.debug.assert(@offsetOf(std.c.Stat, "size") == 96 and @sizeOf(std.c.Stat) == 144);
         }
     }
-    const stat = try b.stackAlloc(144, 8);
-    const rc = try b.syscall(DARWIN_SYS_FSTAT64, &.{ fd, stat });
+    const stat = try b.stackAlloc(if (abi == .linux_x86_64) @sizeOf(std.os.linux.Statx) else 144, 8);
+    const rc = switch (abi) {
+        .darwin => try b.syscall(DARWIN_SYS_FSTAT64, &.{ fd, stat }),
+        .linux_x86_64 => try @import("filesystem.zig").statx(&b, .fd, fd, stat),
+    };
     const stat_err = try b.createBlock();
     const init = try b.createBlock();
     try b.branch(try b.cmp(.cmp_lt, rc, zero), stat_err, init);
     try enter(&b, stat_err);
-    _ = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
+    _ = try b.syscall(abi.nr(.close, DARWIN_SYS_CLOSE), &.{fd});
     try ioErr(&b, out, try b.sub(zero, rc));
     try enter(&b, init);
-    const size = try b.load64(stat, 96);
+    const size = try b.load64(stat, if (abi == .linux_x86_64) @offsetOf(std.os.linux.Statx, "size") else 96);
     // Leave one byte for the EOF probe. Nonnegative off_t fits in 63 bits,
     // so adding one as u64 cannot overflow. Negative hints use one page.
     const hint = try b.select(.u64, try b.cmp(.cmp_lt, size, zero), zero, size);
     const with_probe = try b.add(hint, try b.constU64(1));
     const initial = try b.select(.u64, try b.cmp(.cmp_ult, with_probe, page), page, with_probe);
     _ = try b.call(vec_reserve_fn, .void, &.{ vec, initial });
-    try readToEnd(&b, vec_reserve_fn, out, fd, vec, true);
+    try readToEnd(&b, vec_reserve_fn, out, fd, vec, true, abi);
     return b.finish();
 }
 
-pub fn emitFdReadToEnd(gpa: Allocator, vec_reserve_fn: FnId) !ssa.Function {
+pub fn emitFdReadToEnd(gpa: Allocator, vec_reserve_fn: FnId, abi: FileAbi) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_fd_read_to_end", &.{ .ptr, .u64, .ptr }, .void);
     defer b.deinit();
     try enter(&b, try b.createBlock());
-    try readToEnd(&b, vec_reserve_fn, try b.param(0), try b.param(1), try b.param(2), false);
+    try readToEnd(&b, vec_reserve_fn, try b.param(0), try b.param(1), try b.param(2), false, abi);
     return b.finish();
 }
 
-fn readToEnd(b: *SsaBuilder, vec_reserve_fn: FnId, out: ValueId, fd: ValueId, vec: ValueId, comptime owned: bool) !void {
+fn readToEnd(b: *SsaBuilder, vec_reserve_fn: FnId, out: ValueId, fd: ValueId, vec: ValueId, comptime owned: bool, abi: FileAbi) !void {
     const zero = try b.constU64(0);
     const start = try b.load64(vec, 8);
     const loop = try b.createBlock();
@@ -69,13 +73,13 @@ fn readToEnd(b: *SsaBuilder, vec_reserve_fn: FnId, out: ValueId, fd: ValueId, ve
     const len = try b.load64(vec, 8);
     const ptr = try b.gep(try b.load64(vec, 0), len, 1);
     const avail = try b.sub(try b.load64(vec, 16), len);
-    const n = try b.syscall(DARWIN_SYS_READ, &.{ fd, ptr, try ioChunk(b, avail) });
+    const n = try b.syscall(abi.nr(.read, DARWIN_SYS_READ), &.{ fd, ptr, try ioChunk(b, avail) });
     const checked = try b.createBlock();
     try b.branch(try b.cmp(.cmp_eq, n, try b.sub(zero, try b.constU64(4))), loop, checked); // EINTR
     try enter(b, checked);
     try b.branch(try b.cmp(.cmp_lt, n, zero), fail, advance);
     try enter(b, fail);
-    if (owned) _ = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
+    if (owned) _ = try b.syscall(abi.nr(.close, DARWIN_SYS_CLOSE), &.{fd});
     try ioErr(b, out, try b.sub(zero, n));
     try enter(b, advance);
     try b.store64(vec, try b.add(len, n), 8);
@@ -83,7 +87,7 @@ fn readToEnd(b: *SsaBuilder, vec_reserve_fn: FnId, out: ValueId, fd: ValueId, ve
     try b.sealBlock(loop);
     try enter(b, done);
     if (!owned) try b.store64(out, try b.sub(len, start), 8);
-    try finishIo(b, out, if (owned) fd else null);
+    try finishIo(b, out, if (owned) fd else null, abi);
 }
 
 /// A borrowed destination of exactly n bytes always satisfies Vec::reserve.
@@ -99,7 +103,7 @@ pub const ReadOp = enum { fill_buf, consume, read, read_until, read_line, read_t
 /// (result, receiver, kind, operation, destination, amount or delimiter)
 /// kind: &[u8], BufReader<&[u8]>, BufReader<File>. Buffered readers store
 /// backing pointer, position, filled length, capacity and inline reader.
-pub fn emitBufRead(gpa: Allocator, extend: FnId, validate: FnId) !ssa.Function {
+pub fn emitBufRead(gpa: Allocator, extend: FnId, validate: FnId, abi: FileAbi) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_buf_read", &.{ .ptr, .ptr, .u64, .u64, .ptr, .u64 }, .void);
     defer b.deinit();
     try enter(&b, try b.createBlock());
@@ -153,7 +157,7 @@ pub fn emitBufRead(gpa: Allocator, extend: FnId, validate: FnId) !ssa.Function {
     try b.writeVar(0, slice, copied);
     try b.jump(commit);
     try enter(&b, file);
-    const n = try b.syscall(DARWIN_SYS_READ, &.{ inner, target, try ioChunk(&b, limit) });
+    const n = try b.syscall(abi.nr(.read, DARWIN_SYS_READ), &.{ inner, target, try ioChunk(&b, limit) });
     const checked = try b.createBlock();
     const failed = try b.createBlock();
     try b.branch(try b.cmp(.cmp_eq, n, try b.sub(zero, try b.constU64(4))), loop, checked);
@@ -273,7 +277,8 @@ pub fn emitBufRead(gpa: Allocator, extend: FnId, validate: FnId) !ssa.Function {
     try b.branch(valid, result, invalid);
     try enter(&b, invalid);
     try b.store64(dst, start, 8);
-    try ioErr(&b, out, try b.select(.u64, try b.cmp(.cmp_ne, errno, zero), errno, try b.constU64(92)));
+    const eilseq = try b.constU64(if (abi == .linux_x86_64) 84 else 92);
+    try ioErr(&b, out, try b.select(.u64, try b.cmp(.cmp_ne, errno, zero), errno, eilseq));
     try enter(&b, result);
     const err = try b.cmp(.cmp_ne, errno, zero);
     try b.store64(out, err, 0);

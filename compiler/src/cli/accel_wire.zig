@@ -22,10 +22,7 @@ const TestRunner = @import("test_env.zig").TestRunner;
 const runtime = @import("../sema/runtime_helpers/common.zig");
 const linux_x86 = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 pub const incremental_supported = is_darwin_arm64 or linux_x86;
-pub const host_target = if (builtin.os.tag == .linux)
-    @tagName(builtin.cpu.arch) ++ "-unknown-linux-" ++ @tagName(builtin.abi)
-else
-    "aarch64-apple-darwin";
+pub const host_target = @import("../sema/workspace/mod.zig").host_target;
 const TestBackend = if (linux_x86) x86 else aarch64;
 
 pub fn linkX86(a: Allocator, x: *const x86.CompiledModule, entry: ssa.FnId, void_ret: bool, win: bool) ![]u8 {
@@ -429,6 +426,27 @@ const LazySuite = struct {
     }
 };
 
+/// Only private memory management and the runtime's exit intrinsic can avoid
+/// external inputs. Match the backend's legacy mmap/exit signatures before
+/// interpreting native syscall numbers, which differ between host kernels.
+fn cacheableSyscall(f: *const ssa.Function, i: usize) bool {
+    const number = f.insts.items(.aux)[i];
+    const args = f.callArgsOf(i);
+    const Linux = std.os.linux.syscalls.X64;
+    const mmap_flags: ?u64 = if (number == runtime.DARWIN_SYS_MMAP)
+        runtime.MAP_PRIVATE_ANON
+    else if (linux_x86 and number == @backingInt(Linux.mmap))
+        0x22 // Linux MAP_PRIVATE | MAP_ANONYMOUS
+    else
+        null;
+    if (mmap_flags) |flags| {
+        return args.len == 6 and f.insts.items(.op)[args[3]] == .const_u64 and f.constValueAt(args[3]) == flags;
+    }
+    if (number == runtime.DARWIN_SYS_EXIT) return args.len == 1;
+    const munmap: u32 = if (linux_x86) @backingInt(Linux.munmap) else runtime.DARWIN_SYS_MUNMAP;
+    return number == munmap and args.len == 2;
+}
+
 pub fn runIncrementalTests(gpa: Allocator, io: Io, stdout: anytype, module: *const ssa.Module, tests: []const lower.LoweredTest, cache_path: []const u8, ignored: *usize, opts: TestOptions) !IncTestStats {
     if (comptime !incremental_supported) return error.UnsupportedPlatform;
     const panic_addr = @intFromPtr(&jit.blazeTestPanicUnwind);
@@ -455,7 +473,7 @@ pub fn runIncrementalTests(gpa: Allocator, io: Io, stdout: anytype, module: *con
         var calls: std.ArrayList(u32) = .empty;
         const f_ops = f.insts.items(.op);
         const f_tys = f.insts.items(.ty);
-        for (f_ops, f.insts.items(.lhs), f.insts.items(.rhs), f.insts.items(.aux)) |op, lv, rv, aux| {
+        for (f_ops, f.insts.items(.lhs), f.insts.items(.aux), 0..) |op, lv, aux, i| {
             switch (op) {
                 .call, .fn_ptr => try calls.append(a, aux),
                 // Only private allocator storage is reset independently in
@@ -468,16 +486,8 @@ pub fn runIncrementalTests(gpa: Allocator, io: Io, stdout: anytype, module: *con
                 .call_indirect => if (f_ops[aux] != .const_u64 or f_tys[aux] != .ptr or f.constValueAt(aux) != panic_addr) {
                     cap.unknown_io = true;
                 },
-                .syscall => switch (aux) {
-                    197, 73 => {},
-                    1 => if (rv != 1) {
-                        cap.unknown_io = true;
-                    },
-                    3, 5, 6, 338, 339, 340, 344 => cap.fs_read = true,
-                    116, 93 => cap.clock = true,
-                    500 => cap.random = true,
-                    29, 32, 97, 133, 134 => cap.net = true,
-                    else => cap.unknown_io = true,
+                .syscall => if (!cacheableSyscall(f, i)) {
+                    cap.unknown_io = true;
                 },
                 else => {},
             }
@@ -860,8 +870,8 @@ test "incremental direct global_addr and fs syscall require execution without he
     defer f.deinit();
     const a = f.arena.allocator();
     var m: ssa.Module = .{};
-    var tests: [2]lower.LoweredTest = undefined;
-    for (&tests, [_][]const u8{ "globals", "close_invalid_fd" }, 0..) |*t, name, i| {
+    var tests: [3]lower.LoweredTest = undefined;
+    for (&tests, [_][]const u8{ "globals", "close_invalid_fd", "fcntl_invalid_fd" }, 0..) |*t, name, i| {
         var b = try ssa.SsaBuilder.init(a, name, &.{}, .void);
         defer b.deinit();
         const entry = try b.createBlock();
@@ -869,8 +879,13 @@ test "incremental direct global_addr and fs syscall require execution without he
         try b.sealBlock(entry);
         if (i == 0) {
             _ = try b.load64(try b.globalAddr(0), 0);
+        } else if (i == 1) {
+            const close = if (linux_x86) @backingInt(std.os.linux.syscalls.X64.close) else runtime.DARWIN_SYS_CLOSE;
+            _ = try b.syscall(close, &.{try b.constU64(std.math.maxInt(u64))});
         } else {
-            _ = try b.syscall(6, &.{try b.constU64(std.math.maxInt(u64))});
+            // Linux fcntl is 73: Darwin's munmap number must not make it pure.
+            const fcntl = if (linux_x86) @backingInt(std.os.linux.syscalls.X64.fcntl) else runtime.DARWIN_SYS_FCNTL;
+            _ = try b.syscall(fcntl, &.{ try b.constU64(std.math.maxInt(u64)), try b.constU64(1), try b.constU64(0) });
         }
         try b.ret(null);
         t.* = .{ .fn_id = try m.addFunction(a, try b.finish()), .name = name, .should_panic = false, .ignored = false };
@@ -880,8 +895,8 @@ test "incremental direct global_addr and fs syscall require execution without he
     var ignored: usize = 0;
     for (0..2) |_| {
         const r = try runIncrementalTests(std.testing.allocator, std.testing.io, &out.writer, &m, &tests, path, &ignored, .{});
-        try std.testing.expectEqual(2, r.passed);
-        try std.testing.expectEqual(2, r.impure_forced);
+        try std.testing.expectEqual(3, r.passed);
+        try std.testing.expectEqual(3, r.impure_forced);
         try std.testing.expectEqual(0, r.cache_hits);
     }
     try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "direct.bxec", .data = "corrupt" });

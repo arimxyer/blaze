@@ -34,7 +34,7 @@ pub fn commandOutput(self: *FnLowerer, cmd: Val) anyerror!Val {
     const drain = try b.createBlock();
     try b.branch(try b.load64(child, 8), close, drain);
     try enter(b, close);
-    _ = try b.syscall(runtime_helpers.DARWIN_SYS_CLOSE, &.{try b.load64(child, 16)});
+    _ = try b.syscall(runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env).nr(.close, runtime_helpers.DARWIN_SYS_CLOSE), &.{try b.load64(child, 16)});
     try b.store64(child, zero, 8);
     try b.jump(drain);
     try enter(b, drain);
@@ -118,7 +118,7 @@ pub fn envVar(self: *FnLowerer, key: Val, os: bool) !Val {
 
 pub fn dropCommand(self: *FnLowerer, ptr: ValueId) !void {
     const b = &self.b;
-    inline for (.{ 24, 32, 40 }) |off| try runtime_helpers.closeOwned(b, ptr, off);
+    inline for (.{ 24, 32, 40 }) |off| try runtime_helpers.closeOwned(b, ptr, off, runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env));
     const argv = try b.load64(ptr, 0);
     const len = try b.load64(ptr, 8);
     try disposeEnvironment(self, try b.add(try b.load64(argv, 0), try b.load64(argv, 8)));
@@ -238,7 +238,7 @@ pub fn commandStatus(self: *FnLowerer, cmd: Val) !Val {
         const next = try b.createBlock();
         try b.branch(try b.load64(child.val, offset), close, next);
         try enter(b, close);
-        _ = try b.syscall(runtime_helpers.DARWIN_SYS_CLOSE, &.{try b.load64(child.val, offset + 8)});
+        _ = try b.syscall(runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env).nr(.close, runtime_helpers.DARWIN_SYS_CLOSE), &.{try b.load64(child.val, offset + 8)});
         try b.jump(next);
         try enter(b, next);
     }
@@ -267,7 +267,7 @@ fn tryWaitChild(self: *FnLowerer, child: ValueId) !Val {
 
     // WNOHANG leaves stdin open and only initializes status on a positive return.
     b.switchToBlock(poll);
-    const rc = try b.syscall(7, &.{ try b.load64(child, 0), status, one, zero });
+    const rc = try b.syscall(runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env).nr(.wait4, 7), &.{ try b.load64(child, 0), status, one, zero });
     try b.branch(try b.cmp(.cmp_eq, rc, try b.sub(zero, try b.constU64(4))), poll, check);
     try b.sealBlock(poll);
     try enter(b, check);
@@ -400,7 +400,7 @@ pub fn processMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []cons
             try b.writeVar(rc, b.current_block, try b.constU64(0));
             try b.branch(try b.load64(child.val, 56), done, signal);
             try enter(b, signal);
-            try b.writeVar(rc, signal, try b.syscall(37, &.{ try b.load64(child.val, 0), try b.constU64(9) }));
+            try b.writeVar(rc, signal, try b.syscall(runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env).nr(.kill, 37), &.{ try b.load64(child.val, 0), try b.constU64(9) }));
             try b.jump(done);
             try enter(b, done);
             const ty = try self.tctx.internResult(self.gpa, typeck.TY_VOID, try self.tctx.internIoError(self.gpa));
@@ -470,7 +470,7 @@ pub fn processMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []cons
     } else {
         const off: u32 = if (eql(u8, name, "stdin")) 24 else if (eql(u8, name, "stdout")) 32 else if (eql(u8, name, "stderr")) 40 else return null;
         const replacement = try self.commandFd(try self.lowerExpr(args[0]));
-        try runtime_helpers.closeOwned(b, recv.val, off);
+        try runtime_helpers.closeOwned(b, recv.val, off, runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env));
         try b.store64(recv.val, replacement, off);
     }
     return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, recv.ty, true), .val = recv.val };

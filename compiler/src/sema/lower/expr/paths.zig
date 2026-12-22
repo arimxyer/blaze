@@ -287,34 +287,36 @@ pub fn lowerPathForAccess(self: *FnLowerer, path_node: NodeIndex, start_tok: u32
         if (std.mem.eql(u8, owner_name, "fmt") and std.mem.eql(u8, last_str, "Error") and try self.scopedOwner(segs) == null)
             return .{ .kind = .scalar, .ty = typeck.TY_I64, .val = try self.b.constU64(0) };
         if (std.mem.eql(u8, owner_name, "ErrorKind") and try self.scopedOwner(segs) == null) {
-            const kinds = std.StaticStringMap(u64).initComptime(.{
-                .{ "NotFound", 2 }, // ENOENT
-                .{ "Interrupted", interrupted_code }, // EINTR
-                .{ "Deadlock", 11 }, // EDEADLK
-                .{ "OutOfMemory", 12 }, // ENOMEM
-                .{ "PermissionDenied", 13 }, // EACCES
-                .{ "AlreadyExists", 17 }, // EEXIST
-                .{ "CrossesDevices", 18 }, // EXDEV
-                .{ "NotADirectory", 20 }, // ENOTDIR
-                .{ "IsADirectory", 21 }, // EISDIR
-                .{ "InvalidInput", 22 }, // EINVAL
-                .{ "BrokenPipe", 32 }, // EPIPE
-                .{ "WouldBlock", 35 }, // EAGAIN
-                .{ "Unsupported", 45 }, // ENOTSUP
-                .{ "AddrInUse", 48 }, // EADDRINUSE
-                .{ "AddrNotAvailable", 49 }, // EADDRNOTAVAIL
-                .{ "ConnectionAborted", 53 }, // ECONNABORTED
-                .{ "ConnectionReset", 54 }, // ECONNRESET
-                .{ "NotConnected", 57 }, // ENOTCONN
-                .{ "TimedOut", 60 }, // ETIMEDOUT
-                .{ "ConnectionRefused", 61 }, // ECONNREFUSED
-                .{ "DirectoryNotEmpty", 66 }, // ENOTEMPTY
-                .{ "WriteZero", write_zero_code },
-                .{ "Other", other_code },
-                .{ "InvalidData", invalid_data_code },
-                .{ "UnexpectedEof", invalid_data_code - 1 },
+            const abi = root.runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env);
+            const linux = root.runtime_helpers.FileAbi.linux_x86_64;
+            const kinds = std.StaticStringMap([2]u64).initComptime(.{
+                .{ "NotFound", .{ 2, 2 } },
+                .{ "Interrupted", .{ interrupted_code, interrupted_code } },
+                .{ "Deadlock", .{ 11, linux.errno(.DEADLK, 11) } },
+                .{ "OutOfMemory", .{ 12, 12 } },
+                .{ "PermissionDenied", .{ 13, 13 } },
+                .{ "AlreadyExists", .{ 17, 17 } },
+                .{ "CrossesDevices", .{ 18, 18 } },
+                .{ "NotADirectory", .{ 20, 20 } },
+                .{ "IsADirectory", .{ 21, 21 } },
+                .{ "InvalidInput", .{ 22, 22 } },
+                .{ "BrokenPipe", .{ 32, 32 } },
+                .{ "WouldBlock", .{ 35, linux.errno(.AGAIN, 35) } },
+                .{ "Unsupported", .{ 45, linux.errno(.OPNOTSUPP, 45) } },
+                .{ "AddrInUse", .{ 48, linux.errno(.ADDRINUSE, 48) } },
+                .{ "AddrNotAvailable", .{ 49, linux.errno(.ADDRNOTAVAIL, 49) } },
+                .{ "ConnectionAborted", .{ 53, linux.errno(.CONNABORTED, 53) } },
+                .{ "ConnectionReset", .{ 54, linux.errno(.CONNRESET, 54) } },
+                .{ "NotConnected", .{ 57, linux.errno(.NOTCONN, 57) } },
+                .{ "TimedOut", .{ 60, linux.errno(.TIMEDOUT, 60) } },
+                .{ "ConnectionRefused", .{ 61, linux.errno(.CONNREFUSED, 61) } },
+                .{ "DirectoryNotEmpty", .{ 66, linux.errno(.NOTEMPTY, 66) } },
+                .{ "WriteZero", .{ write_zero_code, write_zero_code } },
+                .{ "Other", .{ other_code, other_code } },
+                .{ "InvalidData", .{ invalid_data_code, invalid_data_code } },
+                .{ "UnexpectedEof", .{ invalid_data_code - 1, invalid_data_code - 1 } },
             });
-            if (kinds.get(last_str)) |value| return .{ .kind = .scalar, .ty = typeck.TY_I64, .val = try self.b.constU64(value) };
+            if (kinds.get(last_str)) |value| return .{ .kind = .scalar, .ty = typeck.TY_I64, .val = try self.b.constU64(value[@intFromBool(abi == .linux_x86_64)]) };
         }
         if (segs.len >= 3 and std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "consts")) {
             if (primitiveFromName(self.tokSlice(segs.toks[segs.len - 3]))) |ty| {

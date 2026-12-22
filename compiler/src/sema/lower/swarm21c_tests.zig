@@ -11,7 +11,6 @@ fn run(src: []const u8) !void {
     defer loaded.deinit(gpa);
     const ws = &loaded;
     const jit = @import("../../codegen/jit.zig");
-    const arm = @import("../../codegen/aarch64.zig");
     const opt = @import("../../ir/opt.zig");
     var res = try resolve.resolveWorkspace(gpa, ws);
     defer res.deinit(gpa);
@@ -26,7 +25,7 @@ fn run(src: []const u8) !void {
     try std.testing.expectEqual(1, out.test_fns.items.len);
     _ = try opt.optimizeModule(gpa, &out.module);
     try opt.validateModule(gpa, &out.module);
-    var compiled = try arm.compileModule(gpa, &out.module, .native);
+    var compiled = try jit.HostBackend.compileModule(gpa, &out.module, .native);
     defer compiled.deinit(gpa);
     var arena = try jit.JitArena.load(gpa, &compiled);
     defer arena.deinit();
@@ -81,7 +80,7 @@ test "file locks contend across opens and share ownership across clones" {
         \\    let second = File::open("{s}").unwrap();
         \\    first.lock().unwrap();
         \\    let copy = first.try_clone().unwrap();
-        \\    assert_eq!(second.try_lock().unwrap_err().raw_os_error().unwrap(), 35);
+        \\    assert_eq!(second.try_lock().unwrap_err().raw_os_error().unwrap(), {d});
         \\    copy.unlock().unwrap();
         \\    second.try_lock().unwrap();
         \\    second.unlock().unwrap();
@@ -92,8 +91,82 @@ test "file locks contend across opens and share ownership across clones" {
         \\    first.sync_data().unwrap();
         \\    first.sync_all().unwrap();
         \\}}
-    , .{ path, path });
+    , .{ path, path, @backingInt(std.posix.E.AGAIN) });
     defer std.testing.allocator.free(src);
+    try run(src);
+}
+
+test "filesystem ABI preserves descriptors and never follows removal symlinks" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "target");
+    try tmp.dir.writeFile(io, .{ .sub_path = "target/keep", .data = "retained" });
+    try tmp.dir.createDirPath(io, "tree/nested");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/nested/data", .data = "removed" });
+    try tmp.dir.symLink(io, "../../target", "tree/nested/alias", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "target", "root_link", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "target", "trailing_link", .{ .is_directory = true });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    const src = try std.fmt.allocPrint(gpa,
+        \\use std::fs::{{self, File}};
+        \\use std::io::{{Read, Write}};
+        \\use std::os::fd::{{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd}};
+        \\use std::os::unix::fs::MetadataExt;
+        \\extern "C" {{ fn fcntl(fd: i32, cmd: i32) -> i32; }}
+        \\#[test] fn check() {{
+        \\    let base = std::path::Path::new("{s}");
+        \\    let plain = base.join("plain");
+        \\    fs::write(&plain, b"abc").unwrap();
+        \\    assert_eq!(fs::read(&plain).unwrap().len(), 3usize);
+        \\    let mut file = fs::OpenOptions::new().read(true).write(true).open(&plain).unwrap();
+        \\    let mut bytes = [0u8; 3];
+        \\    assert_eq!(file.read(&mut bytes[..]).unwrap(), 3usize);
+        \\    assert_eq!(bytes[2], 99u8);
+        \\    file.write_all(b"d").unwrap();
+        \\    let md = file.metadata().unwrap();
+        \\    assert_eq!(md.len(), 4u64);
+        \\    assert_eq!(md.ino(), fs::metadata(&plain).unwrap().ino());
+        \\    assert_eq!(md.dev(), fs::metadata(&plain).unwrap().dev());
+        \\    assert_eq!(md.modified().unwrap(), fs::metadata(&plain).unwrap().modified().unwrap());
+        \\    let transferred = {{
+        \\        let owned = file.as_fd().try_clone_to_owned().unwrap();
+        \\        File::from(owned)
+        \\    }};
+        \\    assert_eq!(transferred.metadata().unwrap().ino(), md.ino());
+        \\    let raw = IntoRawFd::into_raw_fd(transferred);
+        \\    let restored = unsafe {{ File::from_raw_fd(raw) }};
+        \\    assert!(restored.metadata().is_ok());
+        \\    drop(restored);
+        \\    assert_eq!(unsafe {{ fcntl(raw, 1) }}, -1i32);
+        \\    assert_eq!(std::io::Error::last_os_error().raw_os_error().unwrap(), 9i32);
+        \\    let closed = file.as_raw_fd();
+        \\    drop(file);
+        \\    assert_eq!(unsafe {{ fcntl(closed, 1) }}, -1i32);
+        \\    assert_eq!(fs::metadata(base.join("missing")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        \\    assert!(fs::remove_dir_all(&plain).is_err());
+        \\    assert_eq!(fs::read(&plain).unwrap().len(), 4usize);
+        \\    let alias = base.join("tree/nested/alias");
+        \\    assert!(fs::symlink_metadata(&alias).unwrap().is_symlink());
+        \\    assert!(fs::metadata(&alias).unwrap().is_dir());
+        \\    assert_eq!(fs::canonicalize(alias.join("keep")).unwrap(), base.join("target/keep"));
+        \\    let mut links = 0usize;
+        \\    for entry in fs::read_dir(base.join("tree/nested")).unwrap() {{
+        \\        if entry.unwrap().file_type().unwrap().is_symlink() {{ links += 1; }}
+        \\    }}
+        \\    assert_eq!(links, 1usize);
+        \\    fs::remove_dir_all(base.join("root_link")).unwrap();
+        \\    fs::remove_dir_all(base.join("trailing_link///")).unwrap();
+        \\    fs::remove_dir_all(base.join("tree")).unwrap();
+        \\    assert!(!base.join("tree").exists());
+        \\    assert!(!base.join("root_link").exists());
+        \\    assert_eq!(fs::read(base.join("target/keep")).unwrap().len(), 8usize);
+        \\}}
+    , .{path});
+    defer gpa.free(src);
     try run(src);
 }
 

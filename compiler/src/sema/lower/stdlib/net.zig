@@ -11,6 +11,7 @@ const ValueId = root.ValueId;
 const Val = root.Val;
 const FnLowerer = root.FnLowerer;
 const byteBufferArg = @import("io.zig").byteBufferArg;
+const SocketAbi = @import("socket_abi.zig");
 
 pub fn netStruct(self: *FnLowerer, name: []const u8, fields: []const []const u8, types: []const TypeId) !TypeId {
     const sym = try self.ws.interner.intern(self.gpa, name);
@@ -41,19 +42,33 @@ pub fn netSwapPort(self: *FnLowerer, port: ValueId) !ValueId {
     return b.bitOr(try b.mul(try b.urem(port, radix), radix), try b.urem(try b.udiv(port, radix), radix));
 }
 
-fn emitFillSockaddrIn(self: *FnLowerer, addr_val: Val, sa_buf: ValueId) anyerror!ValueId {
+const SocketAddress = struct { ptr: ValueId, valid: ValueId, family: ValueId, len: ValueId };
+
+pub fn socketAddress(self: *FnLowerer, abi: SocketAbi, addr: Val) !SocketAddress {
+    const b = &self.b;
+    const ptr = try self.emitEntryAlloca(32, 8);
+    const valid = try emitFillSockaddrIn(self, abi, addr, ptr);
+    const family = try abi.loadFamily(b, ptr);
+    const len = switch (abi.target) {
+        .darwin => try b.load8(ptr, 0),
+        .linux_x86_64 => try b.select(.u64, try b.cmp(.cmp_eq, family, try b.constU64(abi.af_inet6)), try b.constU64(SocketAbi.ipv6_len), try b.constU64(SocketAbi.ipv4_len)),
+    };
+    return .{ .ptr = ptr, .valid = valid, .family = family, .len = len };
+}
+
+fn emitFillSockaddrIn(self: *FnLowerer, abi: SocketAbi, addr_val: Val, sa_buf: ValueId) anyerror!ValueId {
     const b = &self.b;
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
     const ty = self.tctx.derefAll(addr_val.ty);
-    try b.store64(sa_buf, try b.constU64(0x0210), 0);
+    try b.store64(sa_buf, try b.constU64(abi.header(.v4)), 0);
     try b.store64(sa_buf, zero, 8);
     try b.store64(sa_buf, zero, 16);
     try b.store64(sa_buf, zero, 24);
     if (netOwner(self, ty) == .SocketAddr or netOwner(self, ty) == .SocketAddrV4) {
         const addr = try netAddress(self, addr_val);
         const port = try netSwapPort(self, try b.load32(addr, 4));
-        try b.store32(sa_buf, try b.bitOr(try b.constU64(0x0210), try b.shl(port, try b.constU64(16))), 0);
+        try b.store32(sa_buf, try b.bitOr(try b.constU64(abi.header(.v4)), try b.shl(port, try b.constU64(16))), 0);
         try b.store32(sa_buf, try b.load32(addr, 0), 4);
         const value = try self.loadThroughRefs(addr_val);
         if (value.kind == .scalar) {
@@ -61,7 +76,7 @@ fn emitFillSockaddrIn(self: *FnLowerer, addr_val: Val, sa_buf: ValueId) anyerror
             const done = try b.createBlock();
             try b.branch(try b.lsr(value.val, try b.constU64(63)), wide, done);
             try enter(b, wide);
-            try b.store32(sa_buf, try b.bitOr(try b.constU64(0x1e1c), try b.shl(port, try b.constU64(16))), 0);
+            try b.store32(sa_buf, try b.bitOr(try b.constU64(abi.header(.v6)), try b.shl(port, try b.constU64(16))), 0);
             try b.store32(sa_buf, zero, 4);
             inline for (.{ 8, 16 }) |off| try b.store64(sa_buf, try b.load64(addr, off), off);
             try b.jump(done);
@@ -83,7 +98,7 @@ fn emitFillSockaddrIn(self: *FnLowerer, addr_val: Val, sa_buf: ValueId) anyerror
     const host_ty = self.tctx.derefAll(input.ty);
     if (tuple and isIpv4Word(self, host_ty)) {
         const port = try netSwapPort(self, tuple_port);
-        try b.store32(sa_buf, try b.bitOr(try b.constU64(0x0210), try b.shl(port, try b.constU64(16))), 0);
+        try b.store32(sa_buf, try b.bitOr(try b.constU64(abi.header(.v4)), try b.shl(port, try b.constU64(16))), 0);
         try b.store32(sa_buf, try netWord(self, input, host_ty), 4);
         return one;
     }
@@ -94,6 +109,7 @@ fn emitFillSockaddrIn(self: *FnLowerer, addr_val: Val, sa_buf: ValueId) anyerror
 
 pub fn parseSockaddrBytes(self: *FnLowerer, bytes: Val, sa_buf: ValueId, tuple: bool, tuple_port: ValueId, comptime dual_stack: bool) !ValueId {
     const b = &self.b;
+    const abi = SocketAbi.forTarget(self);
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
     // State holds the cursor, field number, current decimal value and digit count.
@@ -139,9 +155,9 @@ pub fn parseSockaddrBytes(self: *FnLowerer, bytes: Val, sa_buf: ValueId, tuple: 
         try enter(b, close);
         try b.store8(dst, zero, 0);
         const sym = try self.out.module.internExternSym(self.gpa, "inet_pton");
-        const rc = try b.callIndirect(try b.externAddr(sym), .u64, &.{ try b.constU64(30), host, try b.gep(sa_buf, one, 8) });
+        const rc = try b.callIndirect(try b.externAddr(sym), .u64, &.{ try b.constU64(abi.af_inet6), host, try b.gep(sa_buf, one, 8) });
         const colon = try b.cmp(.cmp_eq, try b.load8(current, 2), try b.constU64(':'));
-        try b.store32(sa_buf, try b.constU64(0x1e1c), 0);
+        try b.store32(sa_buf, try b.constU64(abi.header(.v6)), 0);
         try b.store64(state, suffix, 0);
         try b.store64(state, four, 8);
         try b.branch(try b.bitAnd(colon, try b.cmp(.cmp_eq, rc, one)), head, invalid);
@@ -187,7 +203,7 @@ pub fn parseSockaddrBytes(self: *FnLowerer, bytes: Val, sa_buf: ValueId, tuple: 
     if (tuple) try b.store8(sa_buf, acc, 7);
     const port = if (tuple) tuple_port else acc;
     const swapped = try netSwapPort(self, port);
-    try b.store32(sa_buf, try b.bitOr(if (dual_stack) try b.load32(sa_buf, 0) else try b.constU64(0x0210), try b.shl(swapped, try b.constU64(16))), 0);
+    try b.store32(sa_buf, try b.bitOr(if (dual_stack) try b.load32(sa_buf, 0) else try b.constU64(abi.header(.v4)), try b.shl(swapped, try b.constU64(16))), 0);
     const complete = try b.bitAnd(nonempty, try b.cmp(.cmp_eq, field, if (tuple) three else four));
     try b.store64(state, try b.bitAnd(complete, try b.cmp(.cmp_ule, port, port_max)), 0);
     try b.jump(done);
@@ -198,7 +214,7 @@ pub fn parseSockaddrBytes(self: *FnLowerer, bytes: Val, sa_buf: ValueId, tuple: 
     return b.load64(state, 0);
 }
 
-fn netCall(self: *FnLowerer, valid: ValueId, failure: ValueId, number: u32, args: []const ValueId) !ValueId {
+pub fn netCall(self: *FnLowerer, valid: ValueId, failure: ValueId, number: u32, args: []const ValueId) !ValueId {
     const b = &self.b;
     const slot = try self.emitEntryAlloca(8, 8);
     try b.store64(slot, failure, 0);
@@ -219,15 +235,15 @@ fn netResult(self: *FnLowerer, payload: TypeId) !TypeId {
 pub fn udpBind(self: *FnLowerer, args: []const NodeIndex) anyerror!Val {
     if (args.len != 1) return error.UnsupportedConstruct;
     const b = &self.b;
-    const sa = try self.emitEntryAlloca(32, 8);
-    const valid = try emitFillSockaddrIn(self, try self.lowerExpr(args[0]), sa);
+    const abi = SocketAbi.forTarget(self);
+    const sa = try socketAddress(self, abi, try self.lowerExpr(args[0]));
     const zero = try b.constU64(0);
     const two = try b.constU64(2);
-    const fd = try netCall(self, valid, try b.sub(zero, try b.constU64(22)), 97, &.{ try b.load8(sa, 1), two, zero });
+    const fd = try netCall(self, sa.valid, try b.sub(zero, try b.constU64(22)), abi.nr(.socket), &.{ sa.family, two, zero });
     const opened = try b.cmp(.cmp_le, zero, fd);
-    const rc = try netCall(self, opened, fd, 104, &.{ fd, sa, try b.load8(sa, 0) });
+    const rc = try netCall(self, opened, fd, abi.nr(.bind), &.{ fd, sa.ptr, sa.len });
     const failed = try b.cmp(.cmp_lt, rc, zero);
-    _ = try netCall(self, try b.bitAnd(opened, failed), zero, 6, &.{fd});
+    _ = try netCall(self, try b.bitAnd(opened, failed), zero, abi.nr(.close), &.{fd});
     return self.fdSyscallResult(try netResult(self, try udpSocketType(self)), try b.select(.u64, failed, rc, fd));
 }
 
@@ -468,26 +484,25 @@ pub fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const No
     if (owner != .UdpSocket and owner != .TcpStream and owner != .TcpListener) return null;
     const fd = try netWord(self, recv, ty);
     const zero = try b.constU64(0);
-    const size = try b.constU64(28);
+    const abi = SocketAbi.forTarget(self);
     if (args.len == 0 and std.mem.eql(u8, name, "try_clone")) {
         const socket = if (owner == .UdpSocket) try udpSocketType(self) else try netStruct(self, if (owner == .TcpListener) "$net::TcpListener" else "$net::TcpStream", &.{"fd"}, &.{typeck.TY_I32});
-        return try self.fdSyscallResult(try netResult(self, socket), try runtime_helpers.cloneFd(b, fd));
+        return try self.fdSyscallResult(try netResult(self, socket), try runtime_helpers.cloneFd(b, fd, abi.target));
     }
     if (args.len == 1 and owner == .UdpSocket and std.mem.eql(u8, name, "connect")) {
-        const sa = try self.emitEntryAlloca(32, 8);
-        const valid = try emitFillSockaddrIn(self, try self.lowerExpr(args[0]), sa);
-        const rc = try netCall(self, valid, try b.sub(zero, try b.constU64(22)), 98, &.{ fd, sa, try b.load8(sa, 0) });
+        const sa = try socketAddress(self, abi, try self.lowerExpr(args[0]));
+        const rc = try netCall(self, sa.valid, try b.sub(zero, try b.constU64(22)), abi.nr(.connect), &.{ fd, sa.ptr, sa.len });
         return try self.fdSyscallResult(try netResult(self, typeck.TY_VOID), rc);
     }
     if (args.len == 1 and owner == .TcpStream and std.mem.eql(u8, name, "shutdown")) {
-        const rc = try b.syscall(134, &.{ fd, try shutdownMode(self, args[0]) });
+        const rc = try b.syscall(abi.nr(.shutdown), &.{ fd, try shutdownMode(self, args[0]) });
         return try self.fdSyscallResult(try netResult(self, typeck.TY_VOID), rc);
     }
     if (args.len == 1 and owner == .TcpStream and std.mem.eql(u8, name, "set_nodelay")) {
         const on = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_BOOL));
         const opt = try self.emitEntryAlloca(4, 4);
         try b.store32(opt, try b.select(.u64, on, try b.constU64(1), zero), 0);
-        const rc = try b.syscall(105, &.{ fd, try b.constU64(6), try b.constU64(1), opt, try b.constU64(4) });
+        const rc = try b.syscall(abi.nr(.setsockopt), &.{ fd, try b.constU64(6), try b.constU64(1), opt, try b.constU64(4) });
         return try self.fdSyscallResult(try netResult(self, typeck.TY_VOID), rc);
     }
     const accept = owner == .TcpListener and args.len == 0 and std.mem.eql(u8, name, "accept");
@@ -496,19 +511,18 @@ pub fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const No
     if (args.len == 1 and (std.mem.eql(u8, name, "recv") or std.mem.eql(u8, name, "peek"))) {
         const dst = try self.readDestination(args[0], false);
         const flags = if (std.mem.eql(u8, name, "peek")) try b.constU64(2) else zero;
-        const n = try b.syscall(29, &.{ fd, dst.val, dst.len, flags, zero, zero });
+        const n = try b.syscall(abi.nr(.recvfrom), &.{ fd, dst.val, dst.len, flags, zero, zero });
         return try self.fdSyscallResult(try netResult(self, typeck.TY_USIZE), n);
     }
     const connected = args.len == 1 and std.mem.eql(u8, name, "send");
     if (connected or (args.len == 2 and std.mem.eql(u8, name, "send_to"))) {
         const buf = try byteBufferArg(self, args[0], false);
         if (connected) {
-            const n = try b.syscall(133, &.{ fd, buf.val, buf.len, zero, zero, zero });
+            const n = try b.syscall(abi.nr(.sendto), &.{ fd, buf.val, buf.len, zero, zero, zero });
             return try self.fdSyscallResult(try netResult(self, typeck.TY_USIZE), n);
         }
-        const sa = try self.emitEntryAlloca(32, 8);
-        const valid = try emitFillSockaddrIn(self, try self.lowerExpr(args[1]), sa);
-        const n = try netCall(self, valid, try b.sub(zero, try b.constU64(22)), 133, &.{ fd, buf.val, buf.len, zero, sa, try b.load8(sa, 0) });
+        const sa = try socketAddress(self, abi, try self.lowerExpr(args[1]));
+        const n = try netCall(self, sa.valid, try b.sub(zero, try b.constU64(22)), abi.nr(.sendto), &.{ fd, buf.val, buf.len, zero, sa.ptr, sa.len });
         return try self.fdSyscallResult(try netResult(self, typeck.TY_USIZE), n);
     }
     const peek = std.mem.eql(u8, name, "peek_from");
@@ -516,11 +530,11 @@ pub fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const No
     if (receive or accept or local_addr) {
         const sa = try self.emitEntryAlloca(32, 8);
         const len = try self.emitEntryAlloca(4, 4);
-        try b.store32(len, size, 0);
+        try b.store32(len, try b.constU64(SocketAbi.ipv6_len), 0);
         const n = if (receive) blk: {
             const dst = try self.readDestination(args[0], false);
-            break :blk try b.syscall(29, &.{ fd, dst.val, dst.len, if (peek) try b.constU64(2) else zero, sa, len });
-        } else try b.syscall(if (accept) 30 else 32, &.{ fd, sa, len });
+            break :blk try b.syscall(abi.nr(.recvfrom), &.{ fd, dst.val, dst.len, if (peek) try b.constU64(2) else zero, sa, len });
+        } else try b.syscall(if (accept) abi.nr(.accept) else abi.nr(.getsockname), &.{ fd, sa, len });
         const addr = try socketAddrType(self);
         const first = if (accept) try netStruct(self, "$net::TcpStream", &.{"fd"}, &.{typeck.TY_I32}) else typeck.TY_USIZE;
         const payload = if (local_addr) addr else try self.tctx.internTuple(self.gpa, &.{ first, addr });
@@ -540,7 +554,7 @@ pub fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const No
         const host_port = try netSwapPort(self, port);
         try b.store32(slot, host_port, addr_offset + 4);
         const wide = try b.createBlock();
-        try b.branch(try b.cmp(.cmp_eq, try b.load8(sa, 1), try b.constU64(30)), wide, done);
+        try b.branch(try b.cmp(.cmp_eq, try abi.loadFamily(b, sa), try b.constU64(abi.af_inet6)), wide, done);
         try enter(b, wide);
         const ip = try b.gep(sa, try b.constU64(8), 1);
         try b.store64(slot, try packSocketV6(self, ip, host_port), addr_offset);
@@ -551,10 +565,9 @@ pub fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const No
     if (args.len != 1) return null;
     if (std.mem.eql(u8, name, "set_nonblocking")) {
         const on = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_BOOL));
-        const flags = try b.syscall(92, &.{ fd, try b.constU64(3), zero });
-        const mask = try b.constU64(4);
-        const updated = try b.select(.u64, on, try b.bitOr(flags, mask), try b.bitAnd(flags, try b.constU64(~@as(u64, 4))));
-        const rc = try netCall(self, try b.cmp(.cmp_le, zero, flags), flags, 92, &.{ fd, mask, updated });
+        const flags = try b.syscall(abi.nr(.fcntl), &.{ fd, try b.constU64(3), zero });
+        const updated = try b.select(.u64, on, try b.bitOr(flags, try b.constU64(abi.nonblock)), try b.bitAnd(flags, try b.constU64(~abi.nonblock)));
+        const rc = try netCall(self, try b.cmp(.cmp_le, zero, flags), flags, abi.nr(.fcntl), &.{ fd, try b.constU64(4), updated });
         return try self.fdSyscallResult(try netResult(self, typeck.TY_VOID), rc);
     }
     const read = std.mem.eql(u8, name, "set_read_timeout");
@@ -569,6 +582,6 @@ pub fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const No
     const tiny = try b.bitAnd(some, try b.cmp(.cmp_ult, ns, try b.constU64(1000)));
     try b.store64(tv, try b.select(.u64, tiny, try b.constU64(1), us), 8);
     const invalid = try b.bitAnd(some, try b.cmp(.cmp_eq, ns, zero));
-    const rc = try netCall(self, try b.cmp(.cmp_eq, invalid, zero), try b.sub(zero, try b.constU64(22)), 105, &.{ fd, try b.constU64(0xffff), try b.constU64(if (read) 0x1006 else 0x1005), tv, try b.constU64(16) });
+    const rc = try netCall(self, try b.cmp(.cmp_eq, invalid, zero), try b.sub(zero, try b.constU64(22)), abi.nr(.setsockopt), &.{ fd, try b.constU64(abi.sol_socket), try b.constU64(if (read) abi.so_rcvtimeo else abi.so_sndtimeo), tv, try b.constU64(16) });
     return try self.fdSyscallResult(try netResult(self, typeck.TY_VOID), rc);
 }

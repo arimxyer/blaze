@@ -432,7 +432,7 @@ const Decoder = struct {
             const v = &@field(ast.summary, name);
             v.* = try d.value(@TypeOf(v.*));
         }
-        if (ast.summary.macro_call_count != 0) ast.cfg_env = cfg;
+        ast.borrowCfg(&cfg);
         inline for (maps) |name| {
             const map = &@field(ast, name);
             const n = try d.word();

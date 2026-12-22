@@ -3,7 +3,6 @@ const std = root.std;
 
 fn run(source: []const u8) !void {
     const jit = @import("../../codegen/jit.zig");
-    const arm = @import("../../codegen/aarch64.zig");
     const opt = @import("../../ir/opt.zig");
     const gpa = std.testing.allocator;
     var ws = try root.workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "swarm2", source, .{ .include_tests = true });
@@ -21,7 +20,7 @@ fn run(source: []const u8) !void {
     try std.testing.expectEqual(1, out.test_fns.items.len);
     _ = try opt.optimizeModule(gpa, &out.module);
     try opt.validateModule(gpa, &out.module);
-    var compiled = try arm.compileModule(gpa, &out.module, .native);
+    var compiled = try jit.HostBackend.compileModule(gpa, &out.module, .native);
     defer compiled.deinit(gpa);
     var arena = try jit.JitArena.load(gpa, &compiled);
     defer arena.deinit();

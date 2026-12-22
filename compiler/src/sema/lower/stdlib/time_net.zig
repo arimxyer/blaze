@@ -12,7 +12,12 @@ pub fn nowNanos(self: *FnLowerer) !ValueId {
     const b = &self.b;
     const tv = try self.emitEntryAlloca(16, 8);
     const sym = try self.out.module.internExternSym(self.gpa, "clock_gettime");
-    const rc = try b.callIndirect(try b.externAddr(sym), .u64, &.{ try b.constU64(6), tv });
+    // CLOCK_MONOTONIC is 6 on Darwin, but 6 selects a coarse clock on Linux.
+    const clock_id: u64 = switch (root.runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env)) {
+        .linux_x86_64 => @backingInt(std.os.linux.CLOCK.MONOTONIC),
+        .darwin => 6,
+    };
+    const rc = try b.callIndirect(try b.externAddr(sym), .u64, &.{ try b.constU64(clock_id), tv });
     try self.emitBoundsCheck(try b.cmp(.cmp_eq, rc, try b.constU64(0)));
     const secs = try b.mul(try b.load64(tv, 0), try b.constU64(std.time.ns_per_s));
     return b.add(secs, try b.load64(tv, 8));
@@ -22,7 +27,13 @@ fn wallClock(self: *FnLowerer) !ValueId {
     const b = &self.b;
     const tv = try self.emitEntryAlloca(16, 8);
     const zero = try b.constU64(0);
-    const rc = try b.syscall(116, &.{ tv, zero, zero });
+    const rc = switch (root.runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env)) {
+        .linux_x86_64 => blk: {
+            const sym = try self.out.module.internExternSym(self.gpa, "gettimeofday");
+            break :blk try b.callIndirect(try b.externAddr(sym), .u64, &.{ tv, zero });
+        },
+        .darwin => try b.syscall(116, &.{ tv, zero, zero }),
+    };
     try self.emitBoundsCheck(try b.cmp(.cmp_eq, rc, zero));
     const nanos = try b.mul(try b.load32(tv, 8), try b.constU64(std.time.ns_per_us));
     try b.store64(tv, nanos, 8);

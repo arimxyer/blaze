@@ -51,7 +51,7 @@ pub const CargoGraph = struct {
     dirs: std.StringHashMapUnmanaged(CrateId) = .empty,
     manifests: std.StringHashMapUnmanaged(?manifest.Manifest) = .empty,
     plan: ?plans.Plan = null,
-    fn configureTarget(cfg: *macro.CfgEnv, opts: LoadOptions, dependency: bool) void {
+    pub fn configureTarget(cfg: *macro.CfgEnv, opts: LoadOptions, dependency: bool) void {
         cfg.is_test = opts.include_tests and !dependency;
         var parts = std.mem.splitScalar(u8, opts.target, '-');
         cfg.target_arch = parts.next().?;

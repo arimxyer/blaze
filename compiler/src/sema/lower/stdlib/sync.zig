@@ -9,6 +9,25 @@ const IrType = root.IrType;
 const Val = root.Val;
 const FnLowerer = root.FnLowerer;
 
+// These process-local guards protect only short initialization sections.
+// Each global reserves one aligned word, not a platform pthread_mutex_t.
+pub fn lockInit(self: *FnLowerer, guard: root.ValueId) !void {
+    const b = &self.b;
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const retry = try b.createBlock();
+    const acquired = try b.createBlock();
+    try b.jump(retry);
+    b.switchToBlock(retry);
+    try b.branch(try b.atomicCas(.u64, guard, zero, one), retry, acquired);
+    try b.sealBlock(retry);
+    try enter(b, acquired);
+}
+
+pub fn unlockInit(self: *FnLowerer, guard: root.ValueId) !void {
+    try self.b.atomicStore(.u64, guard, try self.b.constU64(0));
+}
+
 pub fn newLock(self: *FnLowerer, value: Val, ty: TypeId) !Val {
     const layout = self.tctx.layoutOf(ty);
     const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
@@ -21,11 +40,10 @@ pub fn newLock(self: *FnLowerer, value: Val, ty: TypeId) !Val {
 pub fn onceLockMethod(self: *FnLowerer, cell: Val, name: []const u8, args: []const NodeIndex) anyerror!Val {
     if (args.len == 0) {
         const inner = self.tctx.types.items(.a)[cell.ty];
-        const state = try self.b.load64(cell.val, 0);
+        const state = try self.b.atomicLoad(.u64, cell.val);
         const ready = try self.b.constU64(1);
         const mutable = std.mem.eql(u8, name, "get_mut");
         if (mutable or std.mem.eql(u8, name, "get")) {
-            _ = try self.b.callIndirect(try self.b.externAddr(try self.out.module.internExternSym(self.gpa, "OSMemoryBarrier")), .void, &.{});
             const ref = try self.tctx.internRef(self.gpa, inner, mutable);
             const ptr = try self.b.gep(cell.val, try self.b.constU64(8), 1);
             const result = try self.emitOptionSome(.{ .kind = .scalar, .ty = ref, .val = ptr }, typeck.TY_ERROR);
@@ -61,7 +79,6 @@ pub fn initOnce(self: *FnLowerer, cell: Val, arg: Val, set: bool) anyerror!Val {
     const b = &self.b;
     const zero = try b.constU64(0);
     const busy = try b.constU64(2);
-    const barrier = try b.externAddr(try self.out.module.internExternSym(self.gpa, "OSMemoryBarrier"));
     const slow = try b.createBlock();
     const retry = try b.createBlock();
     const published = try b.createBlock();
@@ -69,21 +86,19 @@ pub fn initOnce(self: *FnLowerer, cell: Val, arg: Val, set: bool) anyerror!Val {
     const wait = try b.createBlock();
     const init = try b.createBlock();
     const done = try b.createBlock();
-    try b.branch(try b.cmp(.cmp_eq, try b.load64(cell.val, 0), ready), done, slow);
+    try b.branch(try b.cmp(.cmp_eq, try b.atomicLoad(.u64, cell.val), ready), done, slow);
     try enter(b, slow);
-    const lock = try b.externAddr(try self.out.module.internExternSym(self.gpa, "os_unfair_lock_lock"));
-    const unlock = try b.externAddr(try self.out.module.internExternSym(self.gpa, "os_unfair_lock_unlock"));
     const mutex = try b.globalAddr(runtime_helpers.ONCE_LOCK_OFF);
     const owner = try b.globalAddr(runtime_helpers.ONCE_OWNER_OFF);
     const owner_cell = try b.globalAddr(runtime_helpers.ONCE_OWNER_OFF + 8);
     const tid = try b.callIndirect(try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_self")), .ptr, &.{});
     try b.jump(retry);
     b.switchToBlock(retry);
-    _ = try b.callIndirect(lock, .void, &.{mutex});
-    const state = try b.load64(cell.val, 0);
+    try lockInit(self, mutex);
+    const state = try b.atomicLoad(.u64, cell.val);
     try b.branch(try b.cmp(.cmp_eq, state, ready), published, check);
     try enter(b, published);
-    _ = try b.callIndirect(unlock, .void, &.{mutex});
+    try unlockInit(self, mutex);
     try b.jump(done);
     try enter(b, check);
     try b.branch(try b.cmp(.cmp_eq, state, busy), wait, init);
@@ -92,16 +107,16 @@ pub fn initOnce(self: *FnLowerer, cell: Val, arg: Val, set: bool) anyerror!Val {
         try b.cmp(.cmp_ne, try b.load64(owner, 0), tid),
         try b.cmp(.cmp_ne, try b.load64(owner_cell, 0), cell.val),
     );
-    _ = try b.callIndirect(unlock, .void, &.{mutex});
+    try unlockInit(self, mutex);
     try self.emitBoundsCheck(other);
     _ = try b.callIndirect(try b.externAddr(try self.out.module.internExternSym(self.gpa, "sched_yield")), .u64, &.{});
     try b.jump(retry);
     try b.sealBlock(retry);
     try enter(b, init);
-    try b.store64(cell.val, busy, 0);
+    try b.atomicStore(.u64, cell.val, busy);
     try b.store64(owner, tid, 0);
     try b.store64(owner_cell, cell.val, 0);
-    _ = try b.callIndirect(unlock, .void, &.{mutex});
+    try unlockInit(self, mutex);
     const payload = if (set) arg else switch (self.tctx.types.items(.tag)[arg.ty]) {
         .closure_ty => try self.emitClosureCall(arg.ty, arg, &.{}, inner),
         .fn_ptr => try self.emitFnPointerCall(arg, &.{}),
@@ -109,17 +124,15 @@ pub fn initOnce(self: *FnLowerer, cell: Val, arg: Val, set: bool) anyerror!Val {
     };
     if (!set and payload.ty != inner) return error.UnsupportedConstruct;
     try self.emitStoreTyped(ptr, 0, inner, payload);
-    _ = try b.callIndirect(lock, .void, &.{mutex});
+    try lockInit(self, mutex);
     try b.store64(owner, zero, 0);
     try b.store64(owner_cell, zero, 0);
-    _ = try b.callIndirect(barrier, .void, &.{});
-    try self.b.store64(cell.val, ready, 0);
-    _ = try b.callIndirect(unlock, .void, &.{mutex});
+    try self.b.atomicStore(.u64, cell.val, ready);
+    try unlockInit(self, mutex);
     if (set) try self.b.store64(result.val, try self.b.constU64(0), 0);
     try self.b.jump(done);
     self.b.switchToBlock(done);
     try self.b.sealBlock(done);
-    _ = try b.callIndirect(barrier, .void, &.{});
     return result;
 }
 

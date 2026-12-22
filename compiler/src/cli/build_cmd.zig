@@ -121,7 +121,7 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
     var patches = try @import("check_cmd.zig").PatchOptions.init(init.minimal.environ);
     var superopt = false;
     var super_path: ?Bytes = null;
-    var build_target: BuildTarget = .aarch64_macos;
+    var build_target: ?BuildTarget = null;
     var function_map = false;
     var dsym = false;
     var verify = false;
@@ -226,7 +226,12 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
     return emitBuild(gpa, io, stdout, .{
         .super_path = super_path,
         .target = target,
-        .build_target = build_target,
+        .build_target = build_target orelse if (sfi_mode or emit_ixtv_opt != null or (emit_ixtb_opt != null and !native_bundle))
+            .aarch64_macos
+        else if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)
+            .x86_64_linux
+        else
+            .aarch64_macos,
         .patch_policy = patches.policy(),
         .out = out_path_opt,
         .packet = emit_ixtv_opt,
@@ -428,7 +433,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     var lowered = lowering.lowerWithRoots(gpa, &ws, &res, &tctx, .{
         .jobs = options.load.jobs,
         .mode = if (sfi_mode) .sfi else .native,
-        .emit_macho_entry = options.build_target == .aarch64_macos and !sfi_mode,
+        .emit_macho_entry = !sfi_mode and (options.build_target == .aarch64_macos or options.build_target == .x86_64_linux),
         .print_error = !options.silent and !unified and !target.reporting(),
         .collect_errors = target.collect_errors,
         .json_errors = target.json_errors,
@@ -560,7 +565,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
                 try file.writeStreamingAll(io, x86.asBytes());
                 if (artifact) |key| try cache.?.put(key, x86.asBytes(), true);
             } else {
-                const entry_id = lowered.main_fn orelse lowered.entry_fn orelse
+                const entry_id = lowered.entry_fn orelse lowered.main_fn orelse
                     return diagnose("no `fn main` found in {s}", .{path});
                 const image_bytes = try wire.linkX86(gpa, &x86, entry_id, lowered.module.functions.items[entry_id].ret_type == .void, options.build_target == .x86_64_windows);
                 defer gpa.free(image_bytes);

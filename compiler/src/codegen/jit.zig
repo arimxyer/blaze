@@ -12,6 +12,7 @@ const darwin_jit = arm_host and builtin.os.tag.isDarwin();
 const X86Module = @import("x86_64.zig").CompiledModule;
 const Allocator = std.mem.Allocator;
 const aarch64 = @import("aarch64.zig");
+pub const HostBackend = if (builtin.cpu.arch == .x86_64) @import("x86_64.zig") else aarch64;
 const ssa = @import("../ir/ssa/mod.zig");
 
 const FnId = ssa.FnId;

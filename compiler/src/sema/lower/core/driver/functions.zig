@@ -162,7 +162,7 @@ pub fn emitExit(b: *ssa.SsaBuilder, opts: LowerOptions, ret: IrType, exit_code: 
 pub fn emitMachoEntryWrapper(gpa: Allocator, tctx: *typeck.TypeContext, main_id: FnId, main_abi: FnAbi) !ssa.Function {
     const expected_params: u8 = if (main_abi.has_sret) 1 else 0;
     if (main_abi.ssa_param_count != expected_params) return error.UnsupportedConstruct;
-    // Darwin LC_MAIN passes `x0 = argc`, `x1 = argv`. Capture into `__DATA,__bss` slots 0 & 8!
+    // LC_MAIN and the ELF startup stub pass argc/argv in the native argument registers.
     var b = try ssa.SsaBuilder.init(gpa, "_blaze_entry", &.{ .u64, .ptr }, .u64);
     defer b.deinit();
 
@@ -192,7 +192,7 @@ pub fn emitMachoEntryWrapper(gpa: Allocator, tctx: *typeck.TypeContext, main_id:
     } else blk: {
         break :blk try b.call(main_id, main_abi.ssa_ret_type, &.{});
     };
-    _ = try b.syscall(1, &.{exit_code}); // Darwin SYS_exit = 1
+    _ = try b.syscall(1, &.{exit_code}); // Native backends translate Darwin SYS_exit to the target ABI.
     try b.ret(exit_code);
     return b.finish();
 }

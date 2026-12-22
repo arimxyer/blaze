@@ -302,7 +302,8 @@ fn executeOnce(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     const unified = common.cfg.unified() and (test_mode or show_stats or common.cfg.explicit_format != null or common.cfg.report_html != null);
     const inc = incremental and !no_cache;
     if (inc and !wire.incremental_supported) return diagnose("--inc requires Linux x86-64 or Apple Silicon macOS", .{});
-    const cache_tests = inc and !list and builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
+    const linux_x86 = builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux;
+    const cache_tests = inc and !list and linux_x86;
     var inputs = @import("../front/macro/mod.zig").Observations{ .arena = tmp };
     var load: workspace.LoadOptions = .{
         .observations = if (cache_tests) &inputs else null,
@@ -317,7 +318,9 @@ fn executeOnce(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         .environ = environ,
         .resolve_cargo_lock = true,
     };
-    const dir = if (!patches.all and patches.len == 0 and (!test_mode or cache_tests) and !trace_exit and !sfi_fast and !target.refresh and input.id == null and !target.reporting()) blk: {
+    // BZJIT02 stores ARM64 instructions and relocations. The test cache
+    // stores target-tagged SSA and is independent of that image format.
+    const dir = if (!patches.all and patches.len == 0 and ((!test_mode and !linux_x86) or cache_tests) and !trace_exit and !sfi_fast and !target.refresh and input.id == null and !target.reporting()) blk: {
         if (cache_dir) |d| break :blk d;
         if (workspace.lookupEnv(load.environ, "BLAZE_STORE_DIR")) |root| break :blk try images.openStoreDir(io, root);
         if (builtin.is_test) break :blk null;
@@ -618,12 +621,11 @@ fn executeOnce(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         if (unified) try view.run(io, result, null, .{ t0, t1, t2, t3, t4, t4, t4, Io.Clock.Timestamp.now(io, .boot) });
         return result;
     }
-    const x86_tests = builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux and test_mode;
-    var x86_code = if (x86_tests) try @import("../codegen/x86_64.zig").compileModule(gpa, &lowered.module, .native) else null;
+    var x86_code: ?@import("../codegen/x86_64.zig").CompiledModule = if (linux_x86) try jit.HostBackend.compileModule(gpa, &lowered.module, .native) else null;
     defer if (x86_code) |*code| code.deinit(gpa);
     var lazy: jit.Lazy = undefined;
     var engine: demand_jit.LazyJitEngine = undefined;
-    var compiled = if (lazy_slots or x86_tests) aarch64.CompiledModule{} else if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, .native);
+    var compiled = if (lazy_slots or linux_x86) aarch64.CompiledModule{} else if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, .native);
     defer if (demand) lazy.deinit();
     if (demand) state.attach(&lazy, &lowered);
     defer compiled.deinit(gpa);
@@ -735,10 +737,11 @@ fn executeOnce(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         }
     }
     if (demand) compiled.code_words += @intCast((lazy.cursor - compiled.asBytes().len) / 4);
+    const code_words = if (x86_code) |*code| std.math.divCeil(u32, code.code_len, 4) catch unreachable else compiled.code_words;
     const t7 = Io.Clock.Timestamp.now(io, .boot);
 
     if (unified) {
-        try view.run(io, result, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6, t7 });
+        try view.run(io, result, code_words, .{ t0, t1, t2, t3, t4, t5, t6, t7 });
     } else if (show_stats) {
         try stdout.print(
             "blaze run: result={d} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} jit_ms={d:.3} exec_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_words={d}\n",
@@ -753,7 +756,7 @@ fn executeOnce(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
                 elapsedMs(t6, t7),
                 elapsedMs(t0, t7),
                 ws.sysrootCrateCount(),
-                compiled.code_words,
+                code_words,
             },
         );
     }
