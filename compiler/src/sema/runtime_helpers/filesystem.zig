@@ -380,6 +380,8 @@ pub fn emitFsReadDir(gpa: Allocator, vec_reserve_elem_fn: FnId, vec_reserve_fn: 
 /// Descend only through O_NOFOLLOW directory descriptors. Names stay relative
 /// to their parent descriptor, so replacing an entry with a symlink cannot
 /// redirect traversal. The root accepts a symlink, but not a regular file.
+/// Requires an open directory in parent_fd and a path of one component other
+/// than "." and "..". remove_tree_model.zig states and checks the contract.
 pub fn emitLinuxRemoveTree(gpa: Allocator, recurse: FnId) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_linux_remove_tree", &.{ .u64, .ptr, .u64 }, .u64);
     defer b.deinit();
@@ -488,4 +490,8 @@ pub fn emitLinuxRemoveTree(gpa: Allocator, recurse: FnId) !ssa.Function {
     const closed = try b.syscall(abi.nr(.close, DARWIN_SYS_CLOSE), &.{fd});
     try b.ret(try b.select(.u64, try b.cmp(.cmp_lt, first, zero), first, closed));
     return b.finish();
+}
+
+test {
+    _ = @import("remove_tree_model.zig");
 }

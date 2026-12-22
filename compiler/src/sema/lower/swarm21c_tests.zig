@@ -170,6 +170,163 @@ test "filesystem ABI preserves descriptors and never follows removal symlinks" {
     try run(src);
 }
 
+test "remove tree pins relative parents and refuses final dot components" {
+    if (comptime @import("builtin").os.tag != .linux or @import("builtin").cpu.arch != .x86_64) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "prefix/tree/nested");
+    try tmp.dir.writeFile(io, .{ .sub_path = "prefix/tree/nested/data", .data = "remove" });
+    try tmp.dir.createDirPath(io, "guard/child");
+    try tmp.dir.writeFile(io, .{ .sub_path = "guard/keep", .data = "guard retained" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "guard/child/keep", .data = "child retained" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd);
+    const relative = try std.fs.path.relativeAlloc(gpa, cwd, null, cwd, path);
+    defer gpa.free(relative);
+    const src = try std.fmt.allocPrint(gpa,
+        \\use std::fs;
+        \\#[test] fn check() {{
+        \\    let base = std::path::Path::new("{s}");
+        \\    fs::remove_dir_all(base.join("prefix//tree///")).unwrap();
+        \\    assert!(!base.join("prefix/tree").exists());
+        \\    assert!(base.join("prefix").is_dir());
+        \\    assert!(fs::remove_dir_all(base.join("guard/.")).is_err());
+        \\    assert_eq!(fs::read(base.join("guard/keep")).unwrap(), b"guard retained");
+        \\    assert_eq!(fs::read(base.join("guard/child/keep")).unwrap(), b"child retained");
+        \\    assert!(fs::remove_dir_all(base.join("guard/child/..")).is_err());
+        \\    assert_eq!(fs::read(base.join("guard/keep")).unwrap(), b"guard retained");
+        \\    assert_eq!(fs::read(base.join("guard/child/keep")).unwrap(), b"child retained");
+        \\}}
+    , .{relative});
+    defer gpa.free(src);
+    try run(src);
+}
+
+const RemoveTreeSwap = struct {
+    const Kind = enum { descendant_symlink, parent_symlink, disappearing_child };
+    dir: std.Io.Dir,
+    kind: Kind,
+    events: u32 = 0,
+    parent_fd: i32 = -1,
+    allow_file: u64 = 0,
+    mutation_result: i64 = 0,
+    child_result: ?i64 = null,
+
+    // The recurse call is the event: getdents64 has returned "child", but the
+    // real helper has not opened it. Every mutation stays inside the tmpDir.
+    fn before(self: *@This(), parent: u64, path: [*:0]const u8, allow_file: u64) callconv(.c) u64 {
+        if (!std.mem.eql(u8, std.mem.span(path), "child")) return 0;
+        self.events += 1;
+        self.parent_fd = @intCast(parent);
+        self.allow_file = allow_file;
+        if (self.events != 1) return @bitCast(@as(i64, -5));
+        const linux = std.os.linux;
+        const rc = switch (self.kind) {
+            .descendant_symlink, .disappearing_child => linux.renameat(self.parent_fd, path, self.dir.handle, "moved"),
+            .parent_symlink => linux.renameat(self.dir.handle, "tree", self.dir.handle, "moved"),
+        };
+        self.mutation_result = @bitCast(rc);
+        if (self.mutation_result < 0) return rc;
+        const link = switch (self.kind) {
+            .descendant_symlink => linux.symlinkat("../outside", self.parent_fd, path),
+            .parent_symlink => linux.symlinkat("outside", self.dir.handle, "tree"),
+            .disappearing_child => 0,
+        };
+        self.mutation_result = @bitCast(@as(u64, link));
+        return link;
+    }
+
+    fn after(self: *@This(), path: [*:0]const u8, rc: u64) callconv(.c) void {
+        if (std.mem.eql(u8, std.mem.span(path), "child")) self.child_result = @bitCast(rc);
+    }
+};
+
+test "remove tree JIT replays descendant and opened parent swaps and disappearing children" {
+    if (comptime @import("builtin").os.tag != .linux or @import("builtin").cpu.arch != .x86_64) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const ssa = @import("../../ir/ssa/mod.zig");
+    const opt = @import("../../ir/opt.zig");
+    const jit = @import("../../codegen/jit.zig");
+    var event: RemoveTreeSwap = undefined;
+    var module: ssa.Module = .{};
+    defer module.deinit(gpa);
+    // Replace only recurse FnId. Both the root and every child execute the
+    // unchanged production helper; the wrapper runs one synchronous mutation.
+    const helper = try module.addFunction(gpa, try @import("../runtime_helpers/filesystem.zig").emitLinuxRemoveTree(gpa, 1));
+    var b = try ssa.SsaBuilder.init(gpa, "remove_tree_interleave", &.{ .u64, .ptr, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const parent = try b.param(0);
+    const path = try b.param(1);
+    const allow_file = try b.param(2);
+    const state = try b.constU64(@intFromPtr(&event));
+    const mutation = try b.callIndirect(try b.constU64(@intFromPtr(&RemoveTreeSwap.before)), .u64, &.{ state, parent, path, allow_file });
+    const failed = try b.createBlock();
+    const proceed = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_lt, mutation, try b.constU64(0)), failed, proceed);
+    b.switchToBlock(failed);
+    try b.sealBlock(failed);
+    try b.ret(mutation);
+    b.switchToBlock(proceed);
+    try b.sealBlock(proceed);
+    const rc = try b.call(helper, .u64, &.{ parent, path, allow_file });
+    _ = try b.callIndirect(try b.constU64(@intFromPtr(&RemoveTreeSwap.after)), .void, &.{ state, path, rc });
+    try b.ret(rc);
+    try std.testing.expectEqual(1, try module.addFunction(gpa, try b.finish()));
+    _ = try opt.optimizeModule(gpa, &module);
+    try opt.validateModule(gpa, &module);
+    var compiled = try jit.HostBackend.compileModule(gpa, &module, .native);
+    defer compiled.deinit(gpa);
+    var arena = try jit.JitArena.load(gpa, &compiled);
+    defer arena.deinit();
+
+    for (std.enums.values(RemoveTreeSwap.Kind)) |kind| {
+        errdefer std.debug.print("remove tree swap: {s}\n", .{@tagName(kind)});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "outside/child");
+        try tmp.dir.writeFile(io, .{ .sub_path = "outside/keep", .data = "\x00external sentinel\xff" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "outside/child/data", .data = "external child" });
+        try tmp.dir.createDirPath(io, "tree/child");
+        try tmp.dir.writeFile(io, .{ .sub_path = "tree/child/data", .data = "original child" });
+        event = .{ .dir = tmp.dir, .kind = kind };
+        const result: i64 = @bitCast(try arena.call3(helper, @intCast(tmp.dir.handle), @intFromPtr(@as([*:0]const u8, "tree")), 0));
+        try std.testing.expectEqual(@as(i64, 0), event.mutation_result);
+        try std.testing.expectEqual(@as(u32, 1), event.events);
+        try std.testing.expectEqual(@as(u64, 1), event.allow_file);
+        try std.testing.expectEqual(@as(?i64, if (kind == .disappearing_child) -2 else 0), event.child_result);
+        // The opened directory descriptor must close on success and error.
+        try std.testing.expectEqual(@as(i64, -9), @as(i64, @bitCast(std.os.linux.fcntl(event.parent_fd, std.os.linux.F.GETFD, 0))));
+        const sentinel = try tmp.dir.readFileAlloc(io, "outside/keep", gpa, .limited(64));
+        defer gpa.free(sentinel);
+        try std.testing.expectEqualStrings("\x00external sentinel\xff", sentinel);
+        const external_child = try tmp.dir.readFileAlloc(io, "outside/child/data", gpa, .limited(64));
+        defer gpa.free(external_child);
+        try std.testing.expectEqualStrings("external child", external_child);
+        if (kind == .parent_symlink) {
+            try std.testing.expectEqual(@as(i64, -20), result); // unlinkat(AT_REMOVEDIR) refuses the replacement symlink.
+            var link: [32]u8 = undefined;
+            try std.testing.expectEqualStrings("outside", link[0..try tmp.dir.readLink(io, "tree", &link)]);
+            var moved = try tmp.dir.openDir(io, "moved", .{ .iterate = true });
+            defer moved.close(io);
+            var entries = moved.iterate();
+            try std.testing.expect((try entries.next(io)) == null);
+        } else {
+            try std.testing.expectEqual(@as(i64, 0), result);
+            try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "tree", .{ .follow_symlinks = false }));
+            const original = try tmp.dir.readFileAlloc(io, "moved/data", gpa, .limited(64));
+            defer gpa.free(original);
+            try std.testing.expectEqualStrings("original child", original);
+        }
+    }
+}
+
 test "child polling, termination and cached exit status" {
     try run(
         \\use std::process::Command;

@@ -90,16 +90,119 @@ pub fn removeDirAll(self: *FnLowerer, path: Val) !Val {
     b.switchToBlock(remove);
     try b.sealBlock(remove);
     try b.store8(try b.gep(buf, len, 1), zero, 0);
-    const rc = if (abi == .linux_x86_64) blk: {
-        const fd = try b.constU64(@bitCast(@as(i64, std.os.linux.AT.FDCWD)));
-        break :blk try b.call(try self.helper(.linux_remove_tree), .u64, &.{ fd, buf, zero });
-    } else try removeDarwinDirAll(self, buf);
+    const rc = if (abi == .linux_x86_64)
+        try removeLinuxRoot(self, buf, len)
+    else
+        try removeDarwinDirAll(self, buf);
     try b.writeVar(result, b.current_block, rc);
     try b.jump(done);
     b.switchToBlock(done);
     try b.sealBlock(done);
     const ty = try self.tctx.internResult(self.gpa, typeck.TY_VOID, try self.tctx.internIoError(self.gpa));
     return self.fdSyscallResult(ty, try b.readVar(result, done));
+}
+
+/// Resolve the caller's parent path once. Every removal after this point uses
+/// the pinned parent descriptor and a single final component.
+fn removeLinuxRoot(self: *FnLowerer, buf: ValueId, len: ValueId) !ValueId {
+    const b = &self.b;
+    const abi = root.runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const cwd = try b.constU64(@bitCast(@as(i64, std.os.linux.AT.FDCWD)));
+    const fallback = try self.emitEntryAlloca(2, 1);
+    try b.store8(fallback, zero, 1);
+    const result = self.allocVarId();
+    const cursor = self.allocVarId();
+    const parent_path = self.allocVarId();
+    const basename_start = self.allocVarId();
+    const scan = try b.createBlock();
+    const inspect = try b.createBlock();
+    const relative = try b.createBlock();
+    const split = try b.createBlock();
+    const open = try b.createBlock();
+    const open_error = try b.createBlock();
+    const opened = try b.createBlock();
+    const root_error = try b.createBlock();
+    const check_dot = try b.createBlock();
+    const dot_error = try b.createBlock();
+    const remove = try b.createBlock();
+    const close = try b.createBlock();
+    const done = try b.createBlock();
+    try b.writeVar(result, b.current_block, try b.sub(zero, try b.constU64(2))); // ENOENT for an empty path
+    try b.writeVar(cursor, b.current_block, len);
+    try b.branch(try b.cmp(.cmp_eq, len, zero), done, scan);
+    b.switchToBlock(scan);
+    const position = try b.readVar(cursor, scan);
+    try b.branch(try b.cmp(.cmp_eq, position, zero), relative, inspect);
+    b.switchToBlock(inspect);
+    try b.sealBlock(inspect);
+    const separator = try b.sub(position, one);
+    const ch = try b.load8(try b.gep(buf, separator, 1), 0);
+    try b.writeVar(cursor, inspect, separator);
+    try b.branch(try b.cmp(.cmp_eq, ch, try b.constU64('/')), split, scan);
+    try b.sealBlock(scan);
+    b.switchToBlock(relative);
+    try b.sealBlock(relative);
+    try b.store8(fallback, try b.constU64('.'), 0);
+    try b.writeVar(parent_path, relative, fallback);
+    try b.writeVar(basename_start, relative, zero);
+    try b.jump(open);
+    b.switchToBlock(split);
+    try b.sealBlock(split);
+    try b.store8(fallback, try b.constU64('/'), 0);
+    try b.store8(try b.gep(buf, separator, 1), zero, 0);
+    const parent = try b.select(.ptr, try b.cmp(.cmp_eq, separator, zero), fallback, buf);
+    try b.writeVar(parent_path, split, parent);
+    try b.writeVar(basename_start, split, try b.add(separator, one));
+    try b.jump(open);
+    b.switchToBlock(open);
+    try b.sealBlock(open);
+    const start = try b.readVar(basename_start, open);
+    const name = try b.gep(buf, start, 1);
+    const name_len = try b.sub(len, start);
+    // Parent symlinks follow the caller's path semantics during this one open.
+    const flags = try b.constU64(0o10000000 | 0o200000 | abi.flags().cloexec); // O_PATH | O_DIRECTORY | O_CLOEXEC
+    const fd = try b.syscall(abi.nr(.openat, 0), &.{ cwd, try b.readVar(parent_path, open), flags, zero });
+    try b.branch(try b.cmp(.cmp_lt, fd, zero), open_error, opened);
+    b.switchToBlock(open_error);
+    try b.sealBlock(open_error);
+    try b.writeVar(result, open_error, fd);
+    try b.jump(done);
+    b.switchToBlock(opened);
+    try b.sealBlock(opened);
+    try b.branch(try b.cmp(.cmp_eq, name_len, zero), root_error, check_dot);
+    b.switchToBlock(root_error);
+    try b.sealBlock(root_error);
+    try b.writeVar(result, root_error, try b.sub(zero, try b.constU64(16))); // EBUSY: filesystem root
+    try b.jump(close);
+    b.switchToBlock(check_dot);
+    try b.sealBlock(check_dot);
+    const first_dot = try b.cmp(.cmp_eq, try b.load8(name, 0), try b.constU64('.'));
+    const single = try b.cmp(.cmp_eq, name_len, one);
+    const double = try b.bitAnd(
+        try b.cmp(.cmp_eq, name_len, try b.constU64(2)),
+        try b.cmp(.cmp_eq, try b.load8(name, 1), try b.constU64('.')),
+    );
+    try b.branch(try b.bitAnd(first_dot, try b.bitOr(single, double)), dot_error, remove);
+    b.switchToBlock(dot_error);
+    try b.sealBlock(dot_error);
+    try b.writeVar(result, dot_error, try b.sub(zero, try b.constU64(22))); // EINVAL: never descend through "." or ".."
+    try b.jump(close);
+    b.switchToBlock(remove);
+    try b.sealBlock(remove);
+    const rc = try b.call(try self.helper(.linux_remove_tree), .u64, &.{ fd, name, zero });
+    try b.writeVar(result, b.current_block, rc);
+    try b.jump(close);
+    b.switchToBlock(close);
+    try b.sealBlock(close);
+    const first = try b.readVar(result, close);
+    const closed = try b.syscall(abi.nr(.close, root.runtime_helpers.DARWIN_SYS_CLOSE), &.{fd});
+    try b.writeVar(result, close, try b.select(.u64, try b.cmp(.cmp_lt, first, zero), first, closed));
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    return b.readVar(result, done);
 }
 
 fn netSingleField(self: *FnLowerer, name: []const u8, field: []const u8, ty: TypeId) !TypeId {
