@@ -162,12 +162,16 @@ pub fn cloneFileForFs(io: Io, k: FsKind, src: []const u8, dst: []const u8) !Clon
 }
 
 /// Exclusive publication. False requests named fallback before publication.
-pub fn atomicWriteHint(dir: Io.Dir, name: [:0]const u8, data: []const u8) !bool {
+pub fn atomicWriteHint(io: Io, dir: Io.Dir, name: [:0]const u8, data: []const u8) !bool {
     if (os != .linux) return false;
     if (name.len == 0 or std.mem.findAny(u8, name, "/\x00") != null) return error.InvalidName;
     const fd = dir.handle;
     const policy = strategyFor(probeHandle(fd));
     if (!policy.supports_o_tmpfile) return false;
+    // Zig directory handles may be O_PATH. Acquire a syncable handle
+    // before publishing, not after the directory entry is visible.
+    const sync_dir = if (policy.skip_fsync) null else try dir.openDir(io, ".", .{ .iterate = true });
+    defer if (sync_dir) |d| d.close(io);
     const raw = L.openat(fd, ".", .{ .ACCMODE = .RDWR, .CLOEXEC = true, .DIRECTORY = true, .TMPFILE = true }, 0o600);
     if (L.errno(raw) != .SUCCESS) return false;
     const tmp: i32 = @intCast(raw);
@@ -180,7 +184,7 @@ pub fn atomicWriteHint(dir: Io.Dir, name: [:0]const u8, data: []const u8) !bool 
     }
     if (!policy.skip_fsync and L.fsync(tmp) != 0) return error.SyncFailed;
     if (L.linkat(tmp, "", fd, name, 0x1000) != 0) return false;
-    if (!policy.skip_fsync and L.fsync(fd) != 0) return error.PublishedButUnsynced;
+    if (sync_dir) |d| if (L.fsync(d.handle) != 0) return error.PublishedButUnsynced;
     return true;
 }
 
@@ -209,7 +213,7 @@ test "main.check filesystem clone isolation and exclusive publication" {
     defer tmp.cleanup();
     const io = t.io;
     const a = t.allocator;
-    if (!try atomicWriteHint(tmp.dir, "source", "before")) try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "before" });
+    if (!try atomicWriteHint(io, tmp.dir, "source", "before")) try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "before" });
     const src = try tmp.dir.realPathFileAlloc(io, "source", a);
     defer a.free(src);
     const dst = try std.mem.concat(a, u8, &.{ src, ".copy" });
