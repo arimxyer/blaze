@@ -229,7 +229,7 @@ fn encodeAddress(rd: u5, pc_byte_off: i64, target_byte_off: i64) ![2]u32 {
     };
 }
 
-const jit_supported = @import("builtin").os.tag.isDarwin() and @import("builtin").cpu.arch == .aarch64;
+pub const jit_supported = @import("builtin").os.tag.isDarwin() and @import("builtin").cpu.arch == .aarch64;
 
 extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
 extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;

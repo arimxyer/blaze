@@ -46,6 +46,7 @@ const sum = tier0_aarch64.FunctionDesc{
 };
 
 test "Tier-0 AArch64: live MAP_JIT arithmetic, bitwise, shifts, comparisons, branches, loops" {
+    if (!tier0_aarch64.jit_supported) return error.SkipZigTest;
     const Case = struct { tier0_aarch64.Op, i64, i64, i64 };
     for ([_]Case{
         .{ .add, 19, 23, 42 },
@@ -95,6 +96,7 @@ test "Tier-0 AArch64: live MAP_JIT arithmetic, bitwise, shifts, comparisons, bra
 }
 
 test "Tier-0 AArch64: live MAP_JIT recursion (fib) with local stack frame" {
+    if (!tier0_aarch64.jit_supported) return error.SkipZigTest;
     var code = try Emitter.compileFunction(allocator, .{
         .param_count = 1,
         .local_count = 2,
@@ -124,6 +126,7 @@ test "Tier-0 AArch64: live MAP_JIT recursion (fib) with local stack frame" {
 }
 
 test "Tier-0 AArch64: live MAP_JIT > 2 MiB ADRP+ADD positive and negative offsets" {
+    if (!tier0_aarch64.jit_supported) return error.SkipZigTest;
     const slab = try tier0_aarch64.mapJitSlab(3 * 1024 * 1024);
     defer std.posix.munmap(slab);
     inline for (.{
@@ -154,7 +157,7 @@ test "Tier-0 AArch64: SfiAArch64_v1_Strict mode live exec + zero x18/x26..x30 ve
     defer words.deinit(allocator);
     try Emitter.compileFunctionInto(&words, allocator, sum, opts);
     try tier0_aarch64.verifySfiStrict(words.items, true);
-    try equal(55, try run(words.items, 10, 0, 0));
+    if (tier0_aarch64.jit_supported) try equal(55, try run(words.items, 10, 0, 0));
     opts.strict_zero_lr_ret = true;
     try Emitter.compileFunctionInto(&words, allocator, sum, opts);
     try tier0_aarch64.verifySfiStrict(words.items, false);
@@ -207,6 +210,7 @@ test "Tier-0 AArch64: 100,000-instruction single-pass throughput benchmark" {
 }
 
 test "SlotTableJit: live MAP_JIT 1-slot hot-swap (8 -> 64 instructions, < 50 us, zero caller rewrite)" {
+    if (!tier0_aarch64.jit_supported) return error.SkipZigTest;
     var jit = try slot_table.SlotTableJit.init(allocator, 64, 1024 * 1024);
     defer jit.deinit();
     var caller = try Emitter.compileFunction(allocator, .{
@@ -275,22 +279,35 @@ fn checkExit(argv: []const []const u8, expected: u8) !void {
     try equal(std.process.Child.Term{ .exited = expected }, res.term);
 }
 
-fn verifyImage(path: []const u8, expected: u8) !void {
-    try checkExit(&.{ "/usr/bin/codesign", "--verify", "--strict", path }, 0);
-    try checkExit(&.{path}, expected);
+fn verifyImage(path: []const u8, cache: *const macho_delta.CodeDirCache, offset: usize, words: []const u32, expected: u8) !void {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(bytes);
+    const code = std.mem.sliceAsBytes(words);
+    try std.testing.expectEqualSlices(u8, code, bytes[offset..][0..code.len]);
+    const page_size = macho_delta.CS_PAGE_SIZE;
+    for (cache.page_hashes, 0..) |digest, index| {
+        var actual: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes[index * page_size ..][0..page_size], &actual, .{});
+        try equal(digest, actual);
+        try std.testing.expectEqualSlices(u8, &actual, bytes[cache.hash_table_file_off + index * 32 ..][0..32]);
+    }
+    if (builtin.os.tag == .macos) {
+        try checkExit(&.{ "/usr/bin/codesign", "--verify", "--strict", path }, 0);
+        if (builtin.cpu.arch == .aarch64) try checkExit(&.{path}, expected);
+    }
 }
 
 test "MachO Delta: multi-page (>= 128 KB, 32+ pages) signed ARM64 Mach-O + APFS clonefile dirty-page-only patch + codesign --verify --strict" {
-    var nonce: u64 = undefined;
-    io.random(std.mem.asBytes(&nonce));
-    var buffers: [3][96]u8 = undefined;
-    const prefix = "/tmp/blaze_delta_test_{x}_";
-    const base = try std.fmt.bufPrint(&buffers[0], prefix ++ "base", .{nonce});
-    const patched = try std.fmt.bufPrint(&buffers[1], prefix ++ "patched", .{nonce});
-    const grown = try std.fmt.bufPrint(&buffers[2], prefix ++ "grown", .{nonce});
-    defer std.Io.Dir.deleteFileAbsolute(io, base) catch {};
-    defer std.Io.Dir.deleteFileAbsolute(io, patched) catch {};
-    defer std.Io.Dir.deleteFileAbsolute(io, grown) catch {};
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const root = try temp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const base = try std.fs.path.join(allocator, &.{ root, "base" });
+    defer allocator.free(base);
+    const patched = try std.fs.path.join(allocator, &.{ root, "patched" });
+    defer allocator.free(patched);
+    const grown = try std.fs.path.join(allocator, &.{ root, "grown" });
+    defer allocator.free(grown);
 
     var entry = [_]u32{ enc.stpPre(29, 30, 31, -2), enc.NOP, enc.ldpPost(29, 30, 31, 2), enc.RET };
     const spec = macho_delta.EmitSpec{
@@ -307,7 +324,7 @@ test "MachO Delta: multi-page (>= 128 KB, 32+ pages) signed ARM64 Mach-O + APFS 
     entry[1] = macho_delta.blBetween(macho_delta.fnFileOffset(&layout, 0) + 4, macho_delta.fnFileOffset(&layout, 1));
 
     const cold_start = Clock.now(io);
-    var emitted = try macho_delta.emitSignedMachOFile(allocator, base, spec);
+    var emitted = try macho_delta.emitSignedMachOFile(allocator, io, base, spec);
     const cold_us = @as(f64, @floatFromInt(cold_start.durationTo(Clock.now(io)).nanoseconds)) / 1000.0;
     defer emitted.cache.deinit(allocator);
     try expect(emitted.cache.n_code_slots >= 32);
@@ -320,14 +337,16 @@ test "MachO Delta: multi-page (>= 128 KB, 32+ pages) signed ARM64 Mach-O + APFS 
     const round_trip = try cache.serializeSidecar(allocator);
     defer allocator.free(round_trip);
     try std.testing.expectEqualSlices(u8, sidecar, round_trip);
-    try verifyImage(base, 10);
+    try verifyImage(base, &cache, cache.fn_slots[1].file_off, spec.functions[1].code_words, 10);
 
     const delta_start = Clock.now(io);
-    const stats = try macho_delta.patchFunctionDelta(allocator, base, patched, &cache, 1, &.{ enc.movz(0, 42, 0), enc.RET });
+    const changed = [_]u32{ enc.movz(0, 42, 0), enc.RET };
+    const stats = try macho_delta.patchFunctionDelta(allocator, io, base, patched, &cache, 1, &changed);
     const delta_us = @as(f64, @floatFromInt(delta_start.durationTo(Clock.now(io)).nanoseconds)) / 1000.0;
     try expect(stats.dirty_pages_rehashed >= 1 and stats.dirty_pages_rehashed <= 2);
-    try expect(stats.used_clonefile and !stats.used_growth_page);
-    try verifyImage(patched, 42);
+    try expect(!stats.used_growth_page);
+    if (builtin.os.tag == .macos) try expect(stats.used_clonefile);
+    try verifyImage(patched, &cache, cache.fn_slots[1].file_off, &changed, 42);
 
     var replacement: [24]u32 = undefined;
     replacement[0] = enc.movz(0, 55, 0);
@@ -335,11 +354,24 @@ test "MachO Delta: multi-page (>= 128 KB, 32+ pages) signed ARM64 Mach-O + APFS 
     replacement[23] = enc.RET;
     try expect(@sizeOf(@TypeOf(replacement)) > cache.fn_slots[1].capacity);
     const growth_start = Clock.now(io);
-    const growth = try macho_delta.patchFunctionDelta(allocator, patched, grown, &cache, 1, &replacement);
+    const growth = try macho_delta.patchFunctionDelta(allocator, io, patched, grown, &cache, 1, &replacement);
     const growth_us = @as(f64, @floatFromInt(growth_start.durationTo(Clock.now(io)).nanoseconds)) / 1000.0;
-    try expect(growth.used_clonefile and growth.used_growth_page);
+    try expect(growth.used_growth_page);
+    if (builtin.os.tag == .macos) try expect(growth.used_clonefile);
     try expect(growth.dirty_pages_rehashed >= 1 and growth.dirty_pages_rehashed <= 2);
-    try verifyImage(grown, 77);
+    try verifyImage(grown, &cache, growth.new_file_off, &replacement, 77);
+    try verifyImage(base, &emitted.cache, emitted.cache.fn_slots[1].file_off, spec.functions[1].code_words, 10);
+    // An incomplete source cannot replace a good output or update the sidecar.
+    {
+        const file = try temp.dir.openFile(io, "base", .{ .mode = .read_write });
+        defer file.close(io);
+        try file.setLength(io, emitted.cache.fn_slots[1].file_off);
+    }
+    try std.testing.expectError(error.TruncatedImage, macho_delta.patchFunctionDelta(allocator, io, base, grown, &emitted.cache, 1, &changed));
+    const unchanged = try emitted.cache.serializeSidecar(allocator);
+    defer allocator.free(unchanged);
+    try std.testing.expectEqualSlices(u8, sidecar, unchanged);
+    try verifyImage(grown, &cache, growth.new_file_off, &replacement, 77);
     std.debug.print("\n[MACHO_DELTA] mode={s} total_bytes={d} total_pages={d} cold_us={d:.1} delta_us={d:.1} dirty_pages={d} growth_us={d:.1} growth_dirty_pages={d} clonefile={}\n", .{
         @tagName(builtin.mode),     emitted.total_bytes, cache.n_code_slots,          cold_us,              delta_us,
         stats.dirty_pages_rehashed, growth_us,           growth.dirty_pages_rehashed, stats.used_clonefile,
@@ -347,6 +379,7 @@ test "MachO Delta: multi-page (>= 128 KB, 32+ pages) signed ARM64 Mach-O + APFS 
 }
 
 test "LayoutDict: O(1) polymorphic MAP_JIT generic_swap, generic_slice_copy, generic_find_eq across u8, u32, u64, 16B, 24B, 13B" {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
     try equal(16, @sizeOf(layout_dict.LayoutDict));
     var rt = try layout_dict.GenericRuntime.init(allocator);
     defer rt.deinit();
