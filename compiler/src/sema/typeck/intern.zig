@@ -9,12 +9,12 @@ const TypeId = types_mod.TypeId;
 const NONE = types_mod.NONE;
 const TY_VOID = types_mod.TY_VOID;
 const TY_U8 = types_mod.TY_U8;
-const TY_USIZE = types_mod.TY_USIZE;
 const TY_STR = types_mod.TY_STR;
 const TY_SLICE_U8 = types_mod.TY_SLICE_U8;
 const TypeTag = types_mod.TypeTag;
 const StructId = types_mod.StructId;
 const EnumId = types_mod.EnumId;
+const TypeRow = types_mod.TypeRow;
 const GenericTypeKey = types_mod.GenericTypeKey;
 const Diagnostic = types_mod.Diagnostic;
 const context_mod = @import("context.zig");
@@ -65,11 +65,14 @@ pub fn internPathComponent(self: *TypeContext, gpa: Allocator, ws: *workspace.Wo
     return ty;
 }
 
-pub fn internNonZeroUsize(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace) !TypeId {
-    if (self.nonzero_usize) |ty| return ty;
-    const name = try ws.interner.intern(gpa, "std::num::NonZeroUsize");
-    const ty = try self.createAnonStruct(gpa, name, &.{.empty}, &.{TY_USIZE});
-    self.nonzero_usize = ty;
+pub fn internNonZero(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace, inner: TypeId) !TypeId {
+    std.debug.assert(self.isInt(inner));
+    const slot = &self.nonzero[inner];
+    if (slot.* != types_mod.TY_ERROR) return slot.*;
+    // The integer aliases and NonZero<T> name the same transparent wrapper.
+    const name = try ws.interner.intern(gpa, "std::num::NonZero");
+    const ty = try self.createAnonStruct(gpa, name, &.{.empty}, &.{inner});
+    slot.* = ty;
     return ty;
 }
 
@@ -98,7 +101,7 @@ pub fn internBound(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace,
 }
 
 pub fn boundType(self: *TypeContext, gpa: Allocator, elem: TypeId) Allocator.Error!TypeId {
-    if (self.bounds.get(elem)) |ty| return ty;
+    if (self.lookupBound(elem)) |ty| return ty;
     const names = self.bound_names.?;
     const ty = try internPayloadEnum(self, gpa, names[0], names[1..], elem, 0, 2);
     try self.bounds.put(gpa, elem, ty);
@@ -113,13 +116,18 @@ pub fn boundElem(self: *const TypeContext, ty: TypeId) ?TypeId {
     return self.enum_payload_tys.items[self.enum_variants.items(.payload_start)[self.enums.items(.variant_start)[eid]]];
 }
 
-fn internPayloadEnum(self: *TypeContext, gpa: Allocator, owner: SymId, names: []const SymId, inner: TypeId, begin: usize, end: usize) Allocator.Error!TypeId {
+/// Append a nominal enum with one payload, shared by the variants in [begin, end).
+pub fn internPayloadEnum(self: *TypeContext, gpa: Allocator, owner: SymId, names: []const SymId, inner: TypeId, begin: usize, end: usize) Allocator.Error!TypeId {
+    try self.reserve(gpa, .enum_payload_tys, 1);
+    try self.reserve(gpa, .enum_payload_field_names, 1);
+    try self.reserve(gpa, .enum_variants, names.len);
+    try self.reserve(gpa, .enums, 1);
     const payload: u32 = @intCast(self.enum_payload_tys.items.len);
-    try self.enum_payload_tys.append(gpa, inner);
-    try self.enum_payload_field_names.append(gpa, .empty);
+    self.enum_payload_tys.appendAssumeCapacity(inner);
+    self.enum_payload_field_names.appendAssumeCapacity(.empty);
     const first: u32 = @intCast(self.enum_variants.len);
     for (names, 0..) |name, i| {
-        try self.enum_variants.append(gpa, .{
+        self.enum_variants.appendAssumeCapacity(.{
             .name = name,
             .discr = i,
             .payload_start = payload,
@@ -127,7 +135,7 @@ fn internPayloadEnum(self: *TypeContext, gpa: Allocator, owner: SymId, names: []
         });
     }
     const eid: EnumId = @intCast(self.enums.len);
-    try self.enums.append(gpa, .{
+    self.enums.appendAssumeCapacity(.{
         .item_id = NONE,
         .name = owner,
         .variant_start = first,
@@ -151,8 +159,10 @@ pub fn internJoinHandle(self: *TypeContext, gpa: Allocator, ws: *workspace.Works
 pub fn createAnonStruct(self: *TypeContext, gpa: Allocator, name: SymId, field_names: []const SymId, field_tys: []const TypeId) !TypeId {
     const sid: StructId = @intCast(self.structs.len);
     const f_start: u32 = @intCast(self.fields.len);
+    try self.reserve(gpa, .fields, field_tys.len);
+    try self.reserve(gpa, .structs, 1);
     for (field_names, field_tys) |fn_sym, fty| {
-        try self.fields.append(gpa, .{
+        self.fields.appendAssumeCapacity(.{
             .name = fn_sym,
             .ty = fty,
             .offset = 0,
@@ -160,7 +170,7 @@ pub fn createAnonStruct(self: *TypeContext, gpa: Allocator, name: SymId, field_n
             .@"align" = 1,
         });
     }
-    try self.appendStruct(gpa, .{
+    self.structs.appendAssumeCapacity(.{
         .item_id = NONE,
         .name = name,
         .is_tuple = false,
@@ -215,46 +225,60 @@ pub fn channelElem(self: *const TypeContext, ty: TypeId) ?TypeId {
 pub fn internTuple(self: *TypeContext, gpa: Allocator, elems: []const TypeId) !TypeId {
     if (elems.len == 0) return TY_VOID;
     const start: u32 = @intCast(self.extra_types.items.len);
-    try self.extra_types.appendSlice(gpa, elems);
+    try self.reserve(gpa, .extra_types, elems.len);
+    self.extra_types.appendSliceAssumeCapacity(elems);
     return internRaw(self, gpa, .tuple, start, @intCast(elems.len));
 }
 
 pub fn internFnPtr(self: *TypeContext, gpa: Allocator, ret_ty: TypeId, params: []const TypeId) !TypeId {
     const start: u32 = @intCast(self.extra_types.items.len);
-    try self.extra_types.append(gpa, ret_ty);
-    try self.extra_types.appendSlice(gpa, params);
+    try self.reserve(gpa, .extra_types, params.len + 1);
+    self.extra_types.appendAssumeCapacity(ret_ty);
+    self.extra_types.appendSliceAssumeCapacity(params);
     return internRaw(self, gpa, .fn_ptr, start, @intCast(params.len));
 }
 
 pub fn internRaw(self: *TypeContext, gpa: Allocator, tag: TypeTag, a: u32, b: u32) Allocator.Error!TypeId {
-    if (self.slots.len == 0) try rehash(self, gpa, 128);
-    if ((self.types.len + 1) * 10 >= self.slots.len * 7) {
+    const row = TypeRow{ .tag = tag, .a = a, .b = b, .hash = hashTypeKey(self, tag, a, b) };
+    var level = self.inherited;
+    while (level) |base| : (level = base.inherited) {
+        if (base.slots.len == 0) continue;
+        switch (probe(self, base.slots, self.first_local, row)) {
+            .found => |ty| return ty,
+            .vacant => {},
+        }
+    }
+    if ((self.types.len - self.first_local + 1) * 10 >= self.slots.len * 7) {
         try rehash(self, gpa, self.slots.len * 2);
     }
+    const pos = switch (probe(self, self.slots, self.types.len, row)) {
+        .found => |ty| return ty,
+        .vacant => |pos| pos,
+    };
+    const new_id: TypeId = @intCast(self.types.len);
+    try self.reserve(gpa, .types, 1);
+    self.types.appendAssumeCapacity(row);
+    self.slots[pos] = new_id + 1;
+    return new_id;
+}
 
-    const h = hashTypeKey(self, tag, a, b);
-    const mask = self.slots.len - 1;
-    var pos: usize = @truncate(h & mask);
+const Probe = union(enum) { found: TypeId, vacant: usize };
 
+// The owner can publish after a view starts. Those IDs, from `end` on, name
+// unrelated private rows in the view, so skip them without ending the chain.
+fn probe(self: *const TypeContext, slots: []const u32, end: usize, row: TypeRow) Probe {
+    const mask = slots.len - 1;
+    var pos: usize = @truncate(row.hash & mask);
     const tags = self.types.items(.tag);
     const as = self.types.items(.a);
     const bs = self.types.items(.b);
     const hashes = self.types.items(.hash);
-
-    while (true) {
-        const slot = self.slots[pos];
-        if (slot == 0) break;
-        const tid = slot - 1;
-        if (hashes[tid] == h and tags[tid] == tag and typeRowEql(self, tag, as[tid], bs[tid], a, b)) {
-            return tid;
-        }
-        pos = (pos + 1) & mask;
+    while (slots[pos] != 0) : (pos = (pos + 1) & mask) {
+        const tid = slots[pos] - 1;
+        if (tid < end and hashes[tid] == row.hash and tags[tid] == row.tag and
+            typeRowEql(self, row.tag, as[tid], bs[tid], row.a, row.b)) return .{ .found = tid };
     }
-
-    const new_id: TypeId = @intCast(self.types.len);
-    try self.types.append(gpa, .{ .tag = tag, .a = a, .b = b, .hash = h });
-    self.slots[pos] = new_id + 1;
-    return new_id;
+    return .{ .vacant = pos };
 }
 
 fn hashTypeKey(self: *const TypeContext, tag: TypeTag, a: u32, b: u32) u64 {
@@ -287,7 +311,7 @@ pub fn rehash(self: *TypeContext, gpa: Allocator, new_cap: usize) Allocator.Erro
     @memset(new_slots, 0);
     const mask = cap - 1;
     const hashes = self.types.items(.hash);
-    for (0..self.types.len) |i| {
+    for (self.first_local..self.types.len) |i| {
         var pos: usize = @truncate(hashes[i] & mask);
         while (new_slots[pos] != 0) pos = (pos + 1) & mask;
         new_slots[pos] = @intCast(i + 1);

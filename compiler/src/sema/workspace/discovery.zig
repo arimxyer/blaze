@@ -26,7 +26,7 @@ pub fn moduleName(ast: *const parser.Ast, lexed: *const lexer.LexResult, src: []
     return if (name.len == 0) null else name;
 }
 pub const Located = struct { path: []u8, size: u64 };
-pub fn locate(a: Allocator, io: std.Io, dir: []const u8, base: []const u8, root: bool, name: []const u8) !?Located {
+pub fn locate(a: Allocator, io: std.Io, dir: []const u8, base: []const u8, root: bool, name: []const u8, observations: ?*macro.Observations) !?Located {
     const rust = [_][]const u8{ ".rs", "/mod.rs", ".bl", "/mod.bl" };
     const suffixes = if (std.mem.endsWith(u8, base, ".rs")) rust else module_suffixes;
     for (suffixes) |suffix| {
@@ -34,6 +34,7 @@ pub fn locate(a: Allocator, io: std.Io, dir: []const u8, base: []const u8, root:
             if (nested and (root or isDirRoot(base))) continue;
             const path = if (nested) try std.fmt.allocPrint(a, "{s}/{s}/{s}{s}", .{ dir, sourceStem(base), name, suffix }) else try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ dir, name, suffix });
             const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+                if (observations) |obs| if (err == error.FileNotFound) obs.file(io, path, null);
                 a.free(path);
                 if (err == error.FileNotFound) continue;
                 return err;
@@ -104,7 +105,7 @@ pub fn loadDiskChildren(self: *Workspace, gpa: Allocator, io: std.Io, file_id: F
         const mod_path = if (self.files.items(.ast)[file_id].module_paths.get(pm.node)) |path|
             try std.fs.path.resolveAlloc(gpa, &.{ parent_dir, path })
         else
-            (try locate(gpa, io, parent_dir, base_name, is_dir_root, pm.name) orelse continue).path;
+            (try locate(gpa, io, parent_dir, base_name, is_dir_root, pm.name, self.observations) orelse continue).path;
         defer gpa.free(mod_path);
         const child_fid = try loadDiskFileAndMods(self, gpa, io, crate_id, mod_path, false, depth + 1, cfg_env);
         try self.mod_files.put(gpa, (@as(u64, file_id) << 32) | @as(u64, pm.node), child_fid);
@@ -210,10 +211,15 @@ pub fn pathExists(io: std.Io, path: []const u8) !bool {
 }
 
 pub fn implicitSource(tmp: Allocator, io: std.Io, dir: []const u8, stem: []const u8) !?[]const u8 {
+    return observedSource(tmp, io, dir, stem, null);
+}
+
+pub fn observedSource(tmp: Allocator, io: std.Io, dir: []const u8, stem: []const u8, observations: ?*macro.Observations) !?[]const u8 {
     for (source_extensions) |ext| {
         const path = try std.fmt.allocPrint(tmp, "{s}/{s}{s}", .{ dir, stem, ext });
         errdefer tmp.free(path);
         if (try pathExists(io, path)) return path;
+        if (observations) |obs| obs.file(io, path, null);
         tmp.free(path);
     }
     return null;

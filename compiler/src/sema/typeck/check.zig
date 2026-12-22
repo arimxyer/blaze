@@ -3,6 +3,9 @@ const Allocator = std.mem.Allocator;
 const parser = @import("../../front/parser/mod.zig");
 const workspace = @import("../workspace/mod.zig");
 const resolve = @import("../resolve/mod.zig");
+const cas = @import("../../cas.zig");
+const Cache = @import("../function_cache.zig").Cache;
+const signature_cache = @import("signature_cache.zig");
 const types_mod = @import("types.zig");
 const SymId = types_mod.SymId;
 const ItemId = types_mod.ItemId;
@@ -23,6 +26,8 @@ const rehash = intern_mod.rehash;
 const context_mod = @import("context.zig");
 const SignatureName = context_mod.SignatureName;
 const TypeContext = context_mod.TypeContext;
+const body_index = @import("body_index.zig");
+const BodyIndex = body_index.BodyIndex;
 const nodes_mod = @import("nodes.zig");
 const resolveTypeNodeWithSubst = nodes_mod.resolveTypeNodeWithSubst;
 const resolveTypePathTokens = nodes_mod.resolveTypePathTokens;
@@ -40,10 +45,16 @@ pub fn checkWorkspace(
     res: *resolve.ResolveResult,
 ) !TypeContext {
     try @import("windows.zig").register(gpa, ws, res);
-    return checkWithThreshold(gpa, ws, res, 1024, 64);
+    return checkWithThreshold(gpa, ws, res, 1024, 64, null);
 }
 
-fn checkWithThreshold(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, threshold: usize, body_threshold: usize) !TypeContext {
+pub fn checkIncremental(gpa: Allocator, ws: *workspace.Workspace, res: *resolve.ResolveResult, cache: *Cache) !TypeContext {
+    try @import("windows.zig").register(gpa, ws, res);
+    try cache.prepare(ws, res);
+    return checkWithThreshold(gpa, ws, res, 1024, 64, cache);
+}
+
+fn checkWithThreshold(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, threshold: usize, body_threshold: usize, cache: ?*Cache) !TypeContext {
     var ctx = try TypeContext.init(gpa);
     errdefer ctx.deinit(gpa);
 
@@ -261,6 +272,7 @@ fn checkWithThreshold(gpa: Allocator, ws: *workspace.Workspace, res: *const reso
                 .payload_start = p_start,
                 .payload_len = @intCast(enabled_payloads),
                 .is_struct = f_names_opt != null,
+                .is_tuple = lexed.tokens.items(.tag)[vtok + 1] == .l_paren,
             });
             next_discr +%= 1;
             v_rel_idx += 1;
@@ -287,21 +299,40 @@ fn checkWithThreshold(gpa: Allocator, ws: *workspace.Workspace, res: *const reso
     }
 
     // Pass 4 publishes in the same Kahn order as the declaration passes.
-    try signatures(gpa, ws, res, &ctx, functions, threshold);
-    try checkBodies(gpa, ws, res, &ctx, functions, body_threshold);
+    try signatures(gpa, ws, res, &ctx, functions, threshold, cache);
+    if (cache) |c| try c.captureDeclarations(ws, res, &ctx);
+    try finishCheck(gpa, ws, res, &ctx, .{ .registered = functions }, body_threshold, cache);
+    return ctx;
+}
+
+const SignatureSource = union(enum) { registered: usize, restored, retained: *BodyIndex };
+
+/// The caller has restored both declaration tables and prepared the body cache.
+pub fn checkRestored(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, cache: *Cache) !void {
+    const index = if (cache.session) |s| s.bodyIndex(res) else null;
+    try finishCheck(gpa, ws, res, ctx, if (index) |i| .{ .retained = i } else .restored, 64, cache);
+}
+
+fn finishCheck(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, source: SignatureSource, body_threshold: usize, cache: ?*Cache) !void {
+    try checkBodies(gpa, ws, res, ctx, source, body_threshold, cache);
     // SSA functions and static getters borrow interned names through
     // optimization. Reserve body spellings and generated getter names before
     // publishing any of those slices, including in serial workspaces.
     var remaining: usize = 0;
     for (ws.files.items(.src)) |src| remaining += src.len;
-    for (kinds) |kind| if (kind == .static_def or kind == .const_def) {
-        remaining += "__blaze_static_4294967295".len;
+    remaining += switch (source) {
+        .retained => |index| index.getter_bytes,
+        .registered, .restored => body_index.getterBytes(res),
     };
-    try ws.interner.bytes.ensureUnusedCapacity(gpa, remaining);
-    return ctx;
+    // A session lends the same bytes to every restored workspace in turn.
+    if (source == .retained)
+        try ws.interner.borrowBytes(gpa, &cache.?.session.?.names, remaining)
+    else
+        try ws.interner.reserveBytes(gpa, remaining);
 }
 
 const SignatureState = struct {
+    cache: ?*const Cache = null,
     self_sym: SymId = .empty,
     last_impl: NodeIndex = parser.null_node,
     last_file: ?FileId = null,
@@ -316,6 +347,40 @@ const SignatureState = struct {
         const ast = &ws.files.items(.ast)[fi];
         const lexed = &ws.files.items(.lexed)[fi];
         const tok_tags = lexed.tokens.items(.tag);
+        const finfo = ast.fnInfo(node);
+        const p_start: u32 = @intCast(ctx.fn_params.items.len);
+        try ctx.fn_params.ensureUnusedCapacity(gpa, finfo.params.len);
+
+        // A lane restores into its own interner and parameter array. The
+        // normal publish pass still remaps its symbols and structural types.
+        if (state.cache) |cache| {
+            const bytes = cache.rows[item_id].signature;
+            if (bytes.len != 0) {
+                if (bytes.len != finfo.params.len + 1) return error.Corrupt;
+                for (finfo.params, 0..) |pnode, i| {
+                    const pat_node = ast.nodes.items(.lhs)[pnode];
+                    const ty_node = ast.nodes.items(.rhs)[pnode];
+                    if (pat_node == parser.null_node) return error.Corrupt;
+                    const name = try extractPatNameSym(gpa, ws, fi, pat_node);
+                    const ty = try signature_cache.restoreType(gpa, ws, ctx, fi, ty_node, bytes[i]);
+                    ctx.fn_params.appendAssumeCapacity(.{
+                        .name = name,
+                        .ty = ty,
+                        .is_self = false,
+                        .self_is_ref = false,
+                        .self_is_mut = false,
+                    });
+                }
+                ctx.fn_sigs.rows[item_id] = .{
+                    .item_id = item_id,
+                    .param_start = p_start,
+                    .param_len = @intCast(finfo.params.len),
+                    .ret_ty = try signature_cache.restoreType(gpa, ws, ctx, fi, finfo.ret_ty, bytes[finfo.params.len]),
+                    .owner_type_id = TY_ERROR,
+                };
+                return;
+            }
+        }
 
         ctx.signature_name = names[item_id];
         defer ctx.signature_name = .empty;
@@ -338,11 +403,7 @@ const SignatureState = struct {
         }
         const self_ty = subst.self_ty;
 
-        const finfo = ast.fnInfo(node);
-        const p_start: u32 = @intCast(ctx.fn_params.items.len);
-
         ctx.collecting_inputs = .{};
-        try ctx.fn_params.ensureUnusedCapacity(gpa, finfo.params.len);
         for (finfo.params) |pnode| {
             const p_tok = ast.nodes.items(.main_tok)[pnode];
             const p_lhs = ast.nodes.items(.lhs)[pnode];
@@ -479,10 +540,10 @@ pub fn extractPatNameInAst(ast: *const parser.Ast, gpa: Allocator, ws: *workspac
 
 const pool_api = @import("../../fast/work_pool.zig");
 
-fn signatures(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, count: usize, threshold: usize) !void {
+fn signatures(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, count: usize, threshold: usize, cache: ?*const Cache) !void {
     const kinds = res.items.items(.kind);
     if (count < threshold) {
-        var state = SignatureState{};
+        var state = SignatureState{ .cache = cache };
         var names: [512]SignatureName = undefined;
         if (count >= 256) {
             @memset(&names, .{});
@@ -508,7 +569,7 @@ fn signatures(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.Reso
     defer gpa.free(lanes);
     for (lanes, 0..) |*lane, i| lane.* = .{ .entries = entries[n * i / lanes.len .. n * (i + 1) / lanes.len] };
     defer for (lanes) |*lane| lane.arena.deinit();
-    const batch = Batch{ .ws = ws, .res = res, .ctx = ctx, .lanes = lanes };
+    const batch = Batch{ .ws = ws, .res = res, .ctx = ctx, .lanes = lanes, .cache = cache };
     lease.pool.parallelFor(lanes.len, &batch, Batch.run);
     const prefix = ctx.types.len;
     var owner = SignatureState{};
@@ -524,6 +585,7 @@ const Batch = struct {
     res: *const resolve.ResolveResult,
     ctx: *const TypeContext,
     lanes: []Lane,
+    cache: ?*const Cache,
 
     fn run(self: *const Batch, i: usize, _: *pool_api.WorkerCtx) void {
         const lane = &self.lanes[i];
@@ -540,7 +602,7 @@ const Lane = struct {
     strings: @import("../../cas.zig").StringInterner = undefined,
     symbols: []SymId = undefined,
     types: []TypeId = undefined,
-    failure: ?error{ OutOfMemory, TooManyParams } = null,
+    failure: ?error{ OutOfMemory, TooManyParams, Corrupt } = null,
 
     fn check(l: *Lane, b: *const Batch) !void {
         const a = l.arena.allocator();
@@ -553,7 +615,7 @@ const Lane = struct {
         var names: [512]SignatureName = @splat(.{});
         l.local.signature_names = &names;
         defer l.local.signature_names = &.{};
-        var state = SignatureState{};
+        var state = SignatureState{ .cache = b.cache };
         for (l.entries) |*entry| {
             const errors = l.local.error_count;
             const first = l.local.types.len;
@@ -698,7 +760,7 @@ test "parallel signatures preserve serial type and symbol order" {
     defer lr.deinit(a);
     var rr = try resolve.resolveWorkspace(a, &right);
     defer rr.deinit(a);
-    var serial = try checkWithThreshold(a, &left, &lr, std.math.maxInt(usize), std.math.maxInt(usize));
+    var serial = try checkWithThreshold(a, &left, &lr, std.math.maxInt(usize), std.math.maxInt(usize), null);
     defer serial.deinit(a);
     var parallel = try checkWorkspace(a, &right, &rr);
     defer parallel.deinit(a);
@@ -723,6 +785,7 @@ const Bodies = struct {
     res: *const resolve.ResolveResult,
     ctx: *const TypeContext,
     lanes: []BodyLane,
+    pending: ?[]const u32,
     language: []?lang.Error,
     ids: []const u32,
 
@@ -732,8 +795,9 @@ const Bodies = struct {
     }
     fn analyze(b: *const Bodies, i: usize, lane: *BodyLane) void {
         if (i < b.language.len) {
-            const src = b.ws.files.items(.src)[i];
-            const lex = &b.ws.files.items(.lexed)[i];
+            const file = if (b.pending) |dirty| dirty[i] else i;
+            const src = b.ws.files.items(.src)[file];
+            const lex = &b.ws.files.items(.lexed)[file];
             b.language[i] = null;
             lang.checkBlazeLangConstructs(std.heap.smp_allocator, src, lex) catch |err| {
                 b.language[i] = err;
@@ -748,15 +812,44 @@ const Bodies = struct {
     }
 };
 
-fn checkBodies(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, functions: usize, threshold: usize) !void {
-    const ids = try gpa.alloc(u32, functions);
-    defer gpa.free(ids);
-    var count: usize = 0;
-    for (ctx.fn_sigs.rows, 0..) |row, id| if (row != null) {
-        ids[count] = @intCast(id);
-        count += 1;
+fn checkBodies(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, source: SignatureSource, threshold: usize, cache: ?*Cache) !void {
+    // A restored workspace normally has only a few dirty bodies.
+    var ids: std.ArrayList(u32) = switch (source) {
+        .registered => |functions| try .initCapacity(gpa, functions),
+        .restored, .retained => .empty,
     };
-    const language = try gpa.alloc(?lang.Error, ws.files.len);
+    defer ids.deinit(gpa);
+    if (source == .retained) {
+        try source.retained.collect(gpa, cache.?, &ids);
+    } else for (ctx.fn_sigs.rows, 0..) |row, id| if (row != null) {
+        if (cache) |c| {
+            const entry = &c.rows[id];
+            if (source == .restored or entry.signature.len != 0) c.signature_hits += 1;
+            if (entry.clean) {
+                c.check_hits += 1;
+                continue;
+            }
+            const ast = &ws.files.items(.ast)[res.items.items(.file_id)[id]];
+            if (ast.fnInfo(res.items.items(.ast_node)[id]).body == parser.null_node) continue;
+            c.checked += 1;
+        }
+        try ids.append(gpa, @intCast(id));
+    };
+    const count = ids.items.len;
+    // Language checks depend on the final expanded source, not the file
+    // name or the declaration generation. Only successful checks persist.
+    const session = if (cache) |c| c.session else null;
+    const validated = if (session) |s| try s.language(ws.files.len) else null;
+    var dirty: std.ArrayList(u32) = .empty;
+    defer dirty.deinit(gpa);
+    if (validated) |prior| {
+        for (ws.files.items(.content_id), prior, 0..) |current, last, i| {
+            if (!cas.idEql(current, cas.zero_id) and cas.idEql(current, last)) continue;
+            try dirty.append(gpa, @intCast(i));
+        }
+        cache.?.language_hits = ws.files.len - dirty.items.len;
+    }
+    const language = try gpa.alloc(?lang.Error, if (validated != null) dirty.items.len else ws.files.len);
     defer gpa.free(language);
     var lease = if (count >= threshold) try pool_api.acquireSharedPool() else null;
     defer if (lease) |l| l.release();
@@ -767,7 +860,7 @@ fn checkBodies(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.Res
         lane.arena.deinit();
         lane.issues.deinit(std.heap.smp_allocator);
     };
-    const batch = Bodies{ .ws = ws, .res = res, .ctx = ctx, .lanes = lanes, .language = language, .ids = ids[0..count] };
+    const batch = Bodies{ .ws = ws, .res = res, .ctx = ctx, .lanes = lanes, .language = language, .ids = ids.items, .pending = if (validated != null) dirty.items else null };
     const jobs = language.len + (count + Bodies.batch_size - 1) / Bodies.batch_size;
     if (lease) |l| {
         // LPT claims exactly one job per atomic increment.
@@ -778,26 +871,60 @@ fn checkBodies(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.Res
         for (0..jobs) |i| batch.analyze(i, &lanes[0]);
     }
 
-    for (language, 0..) |maybe_err, i| if (maybe_err) |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => try recordError(ctx, gpa, ws, @intCast(i), 0, @errorName(err), switch (err) {
-            error.MissingCapability => "required capability is missing at call",
-            error.LinearNotConsumed => "linear value must be consumed before leaving scope",
-            else => @errorName(err),
-        }),
-    };
+    for (language, 0..) |maybe_err, index| {
+        const i = if (batch.pending) |files| files[index] else index;
+        if (maybe_err) |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => try recordError(ctx, gpa, ws, @intCast(i), 0, @errorName(err), switch (err) {
+                error.MissingCapability => "required capability is missing at call",
+                error.LinearNotConsumed => "linear value must be consumed before leaving scope",
+                else => @errorName(err),
+            }),
+        } else if (validated) |prior| {
+            prior[i] = ws.files.items(.content_id)[i];
+        }
+    }
     var issues: std.ArrayList(borrowck.Issue) = .empty;
     defer issues.deinit(gpa);
     for (lanes) |lane| {
         if (lane.failure) |err| return err;
         try issues.appendSlice(gpa, lane.issues.items);
     }
+    if (source == .retained) try source.retained.settle(gpa, issues.items);
     // Each item belongs to one worker. Stable ties preserve its emission order.
     std.mem.sort(borrowck.Issue, issues.items, {}, borrowck.Issue.lessThan);
     defer ctx.signature_name = .empty;
     for (issues.items) |issue| {
         ctx.signature_name = res.items.items(.name)[issue.item];
         try recordError(ctx, gpa, ws, issue.file, issue.token, issue.kind, issue.message);
+    }
+
+    // Never allocate cache records on workers or publish a failed check.
+    // Fully keyed dependencies share a bulk check result, not per-item data.
+    if (cache) |c| {
+        // Registry errors may be non-fatal to a caller. Never publish a
+        // successful check for a file that produced a diagnostic.
+        if (ctx.error_count != 0) {
+            if (ctx.diagnostics.items.len != ctx.error_count) {
+                c.environment = null;
+                return;
+            }
+            var failed: std.StringHashMapUnmanaged(void) = .empty;
+            defer failed.deinit(gpa);
+            for (ctx.diagnostics.items) |diag| try failed.put(gpa, diag.file, {});
+            const excluded = try gpa.alloc(bool, ws.files.len);
+            defer gpa.free(excluded);
+            for (ws.files.items(.path), excluded) |path, *bad| bad.* = failed.contains(ws.interner.get(path));
+            for (c.rows, res.items.items(.file_id)) |*entry, fi| {
+                if (excluded[fi]) entry.reusable = false;
+            }
+        }
+        if (source != .registered) return;
+        for (ids.items) |id| {
+            const entry = &c.rows[id];
+            if (!entry.reusable or entry.signature.len != 0 or cas.idEql(entry.body, cas.zero_id)) continue;
+            entry.signature = try signature_cache.save(c.a, ws, res, ctx, ctx.fn_sigs.rows[id].?);
+        }
     }
 }
 
@@ -812,7 +939,7 @@ test "borrowck serial and pooled diagnostics match across partial batches" {
     defer ws.deinit(a);
     var res = try resolve.resolveWorkspace(a, &ws);
     defer res.deinit(a);
-    var serial = try checkWithThreshold(a, &ws, &res, 1024, std.math.maxInt(usize));
+    var serial = try checkWithThreshold(a, &ws, &res, 1024, std.math.maxInt(usize), null);
     defer serial.deinit(a);
     var pooled = try checkWorkspace(a, &ws, &res);
     defer pooled.deinit(a);

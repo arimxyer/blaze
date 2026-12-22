@@ -96,6 +96,36 @@ pub const SymSpan = struct {
     hash: u64,
 };
 
+/// Reserve address space for one overlay at a time. Only interned names
+/// need physical pages, not the upper bound over every workspace source.
+pub const ByteStorage = struct {
+    allocator: Allocator = std.heap.page_allocator,
+    buffer: []u8 = &.{},
+    lent: bool = false,
+
+    pub fn deinit(self: *ByteStorage) void {
+        if (self.buffer.len != 0) self.allocator.rawFree(self.buffer, .of(u8), @returnAddress());
+        self.buffer = &.{};
+    }
+
+    /// The caller must check `lent`. The buffer has at least the capacity that
+    /// an ArrayList would reserve for `needed` bytes.
+    fn lend(self: *ByteStorage, needed: usize) Allocator.Error![]u8 {
+        std.debug.assert(!self.lent);
+        const capacity = std.ArrayListUnmanaged(u8).growCapacity(needed);
+        if (self.buffer.len < capacity) {
+            self.deinit();
+            // Allocator.alloc fills even the unused capacity in safe builds.
+            // Keep the tail inaccessible through the interner's items slice.
+            const size = capacity +| capacity / 8;
+            const ptr = self.allocator.rawAlloc(size, .of(u8), @returnAddress()) orelse return error.OutOfMemory;
+            self.buffer = ptr[0..size];
+        }
+        self.lent = true;
+        return self.buffer;
+    }
+};
+
 /// Single-arena, zero-per-string-alloc interner backed by `std.MultiArrayList(SymSpan)`
 /// and a flat open-addressed power-of-2 index table.
 pub const StringInterner = struct {
@@ -105,6 +135,9 @@ pub const StringInterner = struct {
     spans: std.MultiArrayList(SymSpan) = .{},
     /// Open-addressed hash table storing `sym_index + 1` (0 = empty slot).
     slots: []u32 = &.{},
+    /// Set until `deinit` if `bytes` started in storage that outlives this
+    /// interner. Growth can move `bytes` out of it before then.
+    loan: ?*ByteStorage = null,
 
     const empty_slot: u32 = 0;
 
@@ -135,10 +168,43 @@ pub const StringInterner = struct {
     }
 
     pub fn deinit(self: *StringInterner, gpa: Allocator) void {
-        self.bytes.deinit(gpa);
+        // Poison only the used part of a loan, not its whole capacity.
+        if (self.ownsBytes()) self.bytes.deinit(gpa) else @memset(self.bytes.items, undefined);
+        if (self.loan) |storage| storage.lent = false;
         self.spans.deinit(gpa);
         if (self.slots.len > 0) gpa.free(self.slots);
         self.* = .{};
+    }
+
+    fn ownsBytes(self: *const StringInterner) bool {
+        const storage = self.loan orelse return true;
+        return self.bytes.items.ptr != storage.buffer.ptr;
+    }
+
+    /// Reserve room for `additional` bytes. `gpa` never resizes or frees a
+    /// loan. A name in an outgrown loan stays readable until `deinit`.
+    pub fn reserveBytes(self: *StringInterner, gpa: Allocator, additional: usize) Allocator.Error!void {
+        const needed = std.math.add(usize, self.bytes.items.len, additional) catch return error.OutOfMemory;
+        if (needed <= self.bytes.capacity) return;
+        if (self.ownsBytes()) return self.bytes.ensureTotalCapacity(gpa, needed);
+        var owned: std.ArrayListUnmanaged(u8) = .empty;
+        try owned.ensureTotalCapacity(gpa, needed);
+        owned.appendSliceAssumeCapacity(self.bytes.items);
+        self.bytes = owned;
+    }
+
+    /// Like `reserveBytes`, but from `storage` if no other interner holds it.
+    /// `storage` must stay at its address until `deinit` returns the loan.
+    /// Do not copy this interner afterwards, except to make an overlay.
+    pub fn borrowBytes(self: *StringInterner, gpa: Allocator, storage: *ByteStorage, additional: usize) Allocator.Error!void {
+        const needed = std.math.add(usize, self.bytes.items.len, additional) catch return error.OutOfMemory;
+        if (needed <= self.bytes.capacity) return;
+        if (self.loan != null or storage.lent) return self.reserveBytes(gpa, additional);
+        var borrowed: std.ArrayListUnmanaged(u8) = .initBuffer(try storage.lend(needed));
+        borrowed.appendSliceAssumeCapacity(self.bytes.items);
+        self.bytes.deinit(gpa);
+        self.bytes = borrowed;
+        self.loan = storage;
     }
 
     pub fn count(self: *const StringInterner) usize {
@@ -232,7 +298,8 @@ pub const StringInterner = struct {
 
         const off: u32 = @intCast(self.bytes.items.len);
         const len: u32 = @intCast(safe_text.len);
-        try self.bytes.appendSlice(gpa, safe_text);
+        try self.reserveBytes(gpa, safe_text.len);
+        self.bytes.appendSliceAssumeCapacity(safe_text);
         const sym_idx: u32 = @intCast(self.spans.len);
         try self.spans.append(gpa, .{ .off = off, .len = len, .hash = h });
         self.slots[pos] = sym_idx + 1;
@@ -322,6 +389,47 @@ test "worker symbol overlays share existing IDs and isolate misses across rehash
     try std.testing.expectEqualStrings("private", local.get(first));
     try std.testing.expectEqual(root.count() + 81, local.count());
     try std.testing.expect(root.lookup("private") == null);
+}
+
+test "fast.interner borrows retained bytes one view at a time and keeps names readable past them" {
+    const gpa = std.testing.allocator;
+    var storage = ByteStorage{ .allocator = gpa };
+    defer storage.deinit();
+    var root = try StringInterner.init(gpa);
+    defer root.deinit(gpa);
+
+    // A different allocator for the view exposes a free through the wrong one.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var first = root.overlay();
+    const early = try first.intern(a, "early");
+    // Force growth regardless of the allocator's first allocation size.
+    try first.borrowBytes(a, &storage, first.bytes.capacity + 1);
+    const retained = storage.buffer;
+    const name = first.get(early);
+    try std.testing.expectEqual(retained.ptr, name.ptr);
+
+    // The retained bytes have an owner, so the second view uses its own.
+    var second = root.overlay();
+    defer second.deinit(gpa);
+    try second.borrowBytes(gpa, &storage, 16);
+    try std.testing.expect(second.bytes.items.ptr != retained.ptr);
+
+    // Outgrowing the loan must leave published names readable.
+    const long = try a.alloc(u8, retained.len);
+    @memset(long, 'x');
+    const late = try first.intern(a, long);
+    try std.testing.expectEqualStrings("early", name);
+    try std.testing.expectEqualStrings("early", first.get(early));
+    try std.testing.expectEqualStrings(long, first.get(late));
+    try std.testing.expect(storage.lent);
+    first.deinit(a);
+
+    var third = root.overlay();
+    defer third.deinit(gpa);
+    try third.borrowBytes(gpa, &storage, 16);
+    try std.testing.expectEqual(retained.ptr, third.bytes.items.ptr);
 }
 
 pub const EntryKind = enum(u8) {

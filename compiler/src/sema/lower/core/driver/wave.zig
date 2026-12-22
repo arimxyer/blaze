@@ -17,10 +17,13 @@ const BuilderArena = @import("functions.zig").BuilderArena;
 const FnScratch = @import("functions.zig").FnScratch;
 const FnLists = @import("functions.zig").FnLists;
 const finishBuilderFromArena = @import("functions.zig").finishBuilderFromArena;
+const Retained = @import("../../../typeck/retained.zig").Retained;
 
 const pool = @import("../../../../fast/work_pool.zig");
 pub const Worker = struct {
-    structs: typeck.TypeContext.LowerStructs,
+    // Survives snapshots, unlike `memory`. Allocated in place, never moved.
+    columns: std.heap.ArenaAllocator,
+    tables: Retained,
     slab: BuilderArena,
     memory: std.heap.ArenaAllocator,
     // A discarded snapshot still backs earlier slots until the join.
@@ -65,6 +68,8 @@ const StaticData = struct {
 pub const Slot = struct {
     id: FnId,
     result: ?ssa.Function = null,
+    /// On a replay, calls index this ordered list of stable resolver items.
+    replay: ?[]align(1) const ItemId = null,
     statics: @FieldType(LoweredModule, "static_offsets") = .empty,
     constants: []StaticData = &.{},
     fixups: []const u32 = &.{},
@@ -138,10 +143,13 @@ pub const Wave = struct {
     }
 
     pub fn run(self: *Wave, rank: usize, ctx: *pool.WorkerCtx) void {
+        self.runOnWorker(rank, &self.workers[ctx.worker_id]);
+    }
+
+    pub fn runOnWorker(self: *Wave, rank: usize, w: *Worker) void {
         const i = self.jobs[rank].index;
         const slot = &self.slots[i];
         slot.* = .{ .id = self.out.work_queue.items[self.start + i] };
-        const w = &self.workers[ctx.worker_id];
         defer w.slab.reset();
         // Errors and discoveries requiring global state are resolved by the
         // owner at this exact FIFO position, including diagnostic reporting.
@@ -171,7 +179,7 @@ pub const Wave = struct {
             w.tc = try a.create(typeck.TypeContext);
             w.ws.* = self.ws.*;
             w.ws.interner = self.ws.interner.overlay();
-            w.tc.* = try self.tc.lowerSnapshot(a, if (w.snapshot == .fresh) &w.structs else null);
+            w.tc.* = try self.tc.lowerSnapshot(a, if (w.snapshot == .fresh) &w.tables else null);
             w.closures = self.out.closures;
             w.lists = .{};
             w.specs = .empty;
@@ -195,7 +203,6 @@ pub const Wave = struct {
             .mono_map = w.mono,
             .fast_mono_cache = w.fast,
             .array_methods_start = parent.array_methods_start,
-            .into_iter_items = parent.into_iter_items,
             .closures = w.closures,
             .args_iter_ty = parent.args_iter_ty,
             .args_os_iter_ty = parent.args_os_iter_ty,
@@ -358,7 +365,7 @@ pub const Wave = struct {
                 const id = &result.insts.items(.aux)[i];
                 if (id.* & published != 0) {
                     id.* &= ~published;
-                } else if (slot.keys[id.*] == .known) {
+                } else if (self.opts.function_cache == null and slot.keys[id.*] == .known) {
                     id.* = slot.keys[id.*].known;
                 } else try fixups.append(a, @intCast(i));
             },

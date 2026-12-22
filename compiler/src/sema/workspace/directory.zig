@@ -28,14 +28,14 @@ const hit = @import("cache.zig").hit;
 const persist = @import("cache.zig").persist;
 
 pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: LoadOptions) !Workspace {
-    var ws = Workspace{ .compute_content_hashes = opts.compute_content_hashes, .interner = try cas.StringInterner.initCapacity(gpa, 4096, 65536), .include_tests = opts.include_tests };
+    var ws = Workspace{ .compute_content_hashes = opts.compute_content_hashes, .interner = try cas.StringInterner.initCapacity(gpa, 4096, 65536), .include_tests = opts.include_tests, .observations = opts.observations };
     errdefer ws.deinit(gpa);
     var dir = try openDirAnyPath(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const tmp = arena.allocator();
-    var graph = CargoGraph{ .tmp = tmp, .io = io };
+    var graph = CargoGraph{ .tmp = tmp, .io = io, .observations = opts.observations };
     var members: std.ArrayListUnmanaged(MemberMeta) = .empty;
     const base = try canonical(&graph, dir_path);
     graph.root_dir = base;
@@ -64,6 +64,8 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
         try ws.crates.ensureTotalCapacity(gpa, graph.packages.items.len);
         for (graph.packages.items, 0..) |*pkg, i| {
             try graph.configureBuild(pkg, opts, i != 0);
+            // Every indexed directory member is a test target, unlike external dependencies.
+            pkg.cfg.is_test = opts.include_tests;
             const m = pkg.m;
             const name = m.lib_name orelse if (m.package.name.len > 0) m.package.name else std.fs.path.basename(pkg.dir);
             const edition = if (m.package.edition.len > 0) m.package.edition else root.workspace_edition orelse "2024";
@@ -140,16 +142,16 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
     try ws.mod_files.ensureTotalCapacity(gpa, @intCast(batch.files.len));
     for (0..batch.files.len) |i| try linkBatchChildren(&ws, gpa, tmp, @intCast(i), by_sym);
 
+    // Observed snapshots contain local rows only. Never publish inherited
+    // expansions as if they depended on just the caller's source.
+    var write: registry.SnapshotWrite = .{};
+    errdefer write.finish(io) catch |err| std.log.warn("workspace snapshot publication failed: {s}", .{@errorName(err)});
+    if (opts.observations != null) try persist(&batch, io, opts.jobs, &write);
     for (roots, members.items) |root, member| {
         if (root != NONE and member.has_macros and !hit(&batch, member.crate_id)) try expandModuleTree(&ws, gpa, .{ .batch = .{ .paths = by_sym, .io = io, .jobs = opts.jobs } }, root, member.cfg);
     }
 
-    if (batch.scope != null) {
-        const lease = try pool_api.acquirePool(io, opts.jobs);
-        defer lease.release();
-        lease.pool.parallelFor(batch.snapshots.len, &batch, persist);
-        for (batch.snapshots) |snapshot| if (snapshot.failure) |err| return err;
-    }
+    if (opts.observations == null) try persist(&batch, io, opts.jobs, &write);
 
     // Compute minimal transitive sysroot closure across all active crates.
     const tiers = ws.crates.items(.sysroot_tier);
@@ -160,6 +162,7 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
         }
     }
 
+    ws.indexed_crates = ws.crates.len;
     try graph.resolve(&ws, gpa, opts, null);
     // Keep the complete directory index. Only resolve modules reachable
     // from targets after local and imported macros have introduced links.
@@ -209,7 +212,77 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
             if (!reachable) try ast.cfg_disabled_nodes.put(ws.shards[0].allocator(), 0, {});
         }
     }
+    try write.finish(io);
     return ws;
+}
+
+test "observed workspace preserves a multi-block snapshot across edits and path changes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const root = try dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    const home = try std.fmt.allocPrintSentinel(a, "HOME={s}", .{root}, 0);
+    defer a.free(home);
+    const vars = [_:null]?[*:0]const u8{ home.ptr, "BLAZE_NO_DEP_HEAP=0" };
+
+    // Keep full leaves on both sides of lib.rs, with nonuniform bytes
+    // inside the last leaf so a shifted suffix cannot verify by accident.
+    const pad = try a.alloc(u8, 2 * registry.block_size + 4096);
+    defer a.free(pad);
+    @memset(pad, ' ');
+    const tail = "fn tail() {}";
+    @memcpy(pad[pad.len - tail.len ..], tail);
+    try dir.writeFile(t.io, .{ .sub_path = "a.rs", .data = pad });
+    try dir.writeFile(t.io, .{ .sub_path = "z.rs", .data = pad });
+    const Case = struct { src: []const u8, hits: usize = 0, extra: bool = false, disk_full: bool = false };
+    var extra = false;
+    for ([_]Case{
+        .{ .src = "fn one() {}", .hits = 0 },
+        .{ .src = "fn two() {}", .hits = 2 },
+        // A failed asynchronous sync must leave the previous heap readable.
+        .{ .src = "fn failed() {}", .disk_full = true },
+        .{ .src = "fn two() {}", .hits = 3 },
+        .{ .src = "fn longer_name() {}", .hits = 2 },
+        .{ .src = "fn x() {}", .hits = 2 },
+        .{ .src = "fn x() {}", .hits = 3, .extra = true },
+        .{ .src = "fn x() {}", .hits = 3 },
+        .{ .src = "fn x() {}", .hits = 3 },
+    }) |case| {
+        if (case.extra and !extra) try dir.writeFile(t.io, .{ .sub_path = "b.rs", .data = "fn added() {}" });
+        if (!case.extra and extra) try dir.deleteFile(t.io, "b.rs");
+        extra = case.extra;
+        try dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = case.src });
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var observations = @import("../../front/macro/mod.zig").Observations{ .arena = arena.allocator() };
+        const options: LoadOptions = .{
+            .heap_policy = .all,
+            .jobs = 3,
+            .observations = &observations,
+            .environ = .{ .block = .{ .slice = &vars } },
+        };
+        if (case.disk_full) {
+            var vtable = t.io.vtable.*;
+            vtable.fileSync = struct {
+                fn sync(_: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {
+                    return error.NoSpaceLeft;
+                }
+            }.sync;
+            const io = std.Io{ .userdata = t.io.userdata, .vtable = &vtable };
+            try t.expectError(error.NoSpaceLeft, Workspace.loadFromPathWithOptions(a, io, root, options));
+            continue;
+        }
+        var ws = try Workspace.loadFromPathWithOptions(a, t.io, root, options);
+        defer ws.deinit(a);
+        try t.expectEqual(case.hits, ws.member_hits);
+        try t.expectEqual(if (extra) @as(usize, 4) else 3, ws.files.len);
+        try t.expectEqualStrings(case.src, ws.files.items(.src)[ws.crates.items(.root_file)[0]]);
+        try t.expectEqualStrings(pad, ws.files.items(.src)[ws.files.len - 1]);
+    }
 }
 
 test "single source root with modules and dependency loads identically across job counts" {
@@ -245,6 +318,41 @@ test "single source root with modules and dependency loads identically across jo
     }
 }
 
+test "dependency macro imports keep their defining crate and module scope" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep.rs", .data =
+        \\#[macro_export] macro_rules! make { ($($t:tt)+) => { $crate::build!($($t)+) } }
+        \\#[macro_export] macro_rules! build {
+        \\    (<$name:ident $(: $bound:path)?> {$($key:ident: $value:expr),*}) => {
+        \\        $crate::Record { $($key: $value),* }
+        \\    }
+        \\}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "main.rs", .data =
+        \\use dep::{make as record};
+        \\mod child;
+        \\mod unrelated { fn f() { record!(); } }
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "child.rs", .data =
+        \\use super::*;
+        \\#[cfg(any())] fn disabled() { record!(); }
+        \\fn f() { record!(<T: Display> {a: true, b: 42}); }
+    });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "main.rs", a);
+    defer a.free(path);
+    const dep = try tmp.dir.realPathFileAlloc(t.io, "dep.rs", a);
+    defer a.free(dep);
+    var ws = try Workspace.loadFromPathWithOptions(a, t.io, path, .{ .deps = &.{.{ .name = "dep", .path = dep }} });
+    defer ws.deinit(a);
+    const root = ws.crates.items(.root_file)[0];
+    try t.expect(std.mem.find(u8, ws.files.items(.src)[root], "record!()") != null);
+    const child = ws.lookupModFile(root, ws.files.items(.ast)[root].rootItems()[1]) orelse return error.MissingChild;
+    try t.expect(std.mem.find(u8, ws.files.items(.src)[child], "dep::Record { a : true, b : 42 }") != null);
+}
+
 test "manifest library root controls reachability of nested test modules" {
     const io = std.testing.io;
     const a = std.testing.allocator;
@@ -275,7 +383,7 @@ test "manifest library root controls reachability of nested test modules" {
     }
 }
 
-test "BZDH workspace and module snapshots invalidate on a same-size syntax edit" {
+test "BZDH workspace reuses unchanged rows across a same-size syntax edit" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     const a = t.allocator;
@@ -290,15 +398,80 @@ test "BZDH workspace and module snapshots invalidate on a same-size syntax edit"
     try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "mod child;" });
     const path = try tmp.dir.realPathFileAlloc(t.io, "lib.rs", a);
     defer a.free(path);
-    for ([_][]const u8{ root, path }) |input| {
+    const Case = struct { input: []const u8, tests: bool = false };
+    for ([_]Case{ .{ .input = root }, .{ .input = root, .tests = true }, .{ .input = path } }) |case| {
+        var options = opts;
+        options.include_tests = case.tests;
         try tmp.dir.writeFile(t.io, .{ .sub_path = "child.rs", .data = "pub fn good() {}" });
         for (0..4) |i| {
             if (i == 2) try tmp.dir.writeFile(t.io, .{ .sub_path = "child.rs", .data = "pub fn good() {(" });
-            var ws = try Workspace.loadFromPathWithOptions(a, t.io, input, opts);
+            var ws = try Workspace.loadFromPathWithOptions(a, t.io, case.input, options);
             defer ws.deinit(a);
-            try t.expectEqual(i % 2, ws.dep_heaps.items.len);
+            const indexed = std.mem.eql(u8, case.input, root);
+            const borrowed = i % 2 != 0 or (indexed and i == 2);
+            try t.expectEqual(@intFromBool(borrowed), ws.dep_heaps.items.len);
+            if (indexed and i == 2) {
+                const lib = ws.crates.items(.root_file)[0];
+                const child = ws.lookupModFile(lib, ws.files.items(.ast)[lib].rootItems()[0]) orelse return error.MissingChild;
+                try t.expect(!ws.files.items(.owns_src)[lib]);
+                try t.expect(ws.files.items(.owns_src)[child]);
+                try t.expectEqualStrings("mod child;", ws.files.items(.src)[lib]);
+                try t.expectEqualStrings("pub fn good() {(", ws.files.items(.src)[child]);
+            }
             try t.expectEqual(i >= 2, ws.totalParseErrors() != 0);
         }
+    }
+
+    // An untouched caller must not keep the previous expansion.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "child.rs", .data = "declare!();" });
+    inline for (.{ "first", "other" }) |name| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "macro_rules! declare { () => { pub fn " ++ name ++ "() {} } } mod child;" });
+        var ws = try Workspace.loadFromPathWithOptions(a, t.io, root, opts);
+        defer ws.deinit(a);
+        const lib = ws.crates.items(.root_file)[0];
+        const child = ws.lookupModFile(lib, ws.files.items(.ast)[lib].rootItems()[1]) orelse return error.MissingChild;
+        try t.expect(std.mem.find(u8, ws.files.items(.src)[child], name) != null);
+    }
+}
+
+test "observed workspace reuses only local renders and replays external reads" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const root = try dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    const home = try std.fmt.allocPrintSentinel(a, "HOME={s}", .{root}, 0);
+    defer a.free(home);
+    const vars = [_:null]?[*:0]const u8{ home.ptr, "BLAZE_NO_DEP_HEAP=0" };
+    try dir.writeFile(t.io, .{ .sub_path = "child.rs", .data = "declare!();" });
+    try dir.writeFile(t.io, .{ .sub_path = "local.rs", .data = "fn local() { let _ = stringify!(ok); }" });
+    try dir.writeFile(t.io, .{ .sub_path = "external.rs", .data = "const TEXT: &str = include_str!(\"text.txt\");" });
+    inline for (.{ "first", "first", "other" }, .{ 0, 3, 2 }) |name, hits| {
+        try dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "macro_rules! declare { () => { pub fn " ++ name ++ "() {} } } mod child; mod local; mod external;" });
+        try dir.writeFile(t.io, .{ .sub_path = "text.txt", .data = name });
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var observations = @import("../../front/macro/mod.zig").Observations{ .arena = arena.allocator() };
+        var ws = try Workspace.loadFromPathWithOptions(a, t.io, root, .{
+            .heap_policy = .all,
+            .jobs = 3,
+            .include_tests = true,
+            .observations = &observations,
+            .environ = .{ .block = .{ .slice = &vars } },
+        });
+        defer ws.deinit(a);
+        try t.expectEqual(@as(usize, hits), ws.member_hits);
+        const lib = ws.crates.items(.root_file)[0];
+        const items = ws.files.items(.ast)[lib].rootItems();
+        const child = ws.lookupModFile(lib, items[1]) orelse return error.MissingChild;
+        const external = ws.lookupModFile(lib, items[3]) orelse return error.MissingChild;
+        try t.expect(std.mem.find(u8, ws.files.items(.src)[child], name) != null);
+        try t.expect(std.mem.find(u8, ws.files.items(.src)[external], name) != null);
+        const path = try std.fs.path.join(arena.allocator(), &.{ root, "text.txt" });
+        try t.expectEqual(cas.hashRaw(name), observations.files.get(path).?.?);
     }
 }
 

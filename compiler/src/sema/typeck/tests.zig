@@ -629,3 +629,39 @@ test "borrowck language entry point checks original Rust tokens" {
     try std.testing.expectError(error.UnionTypeMismatch, check(a, "fn f()->A | A {}"));
     try check(a, "fn requires() {} fn f(){ requires(); /* using (fs) */ let s=\"#[blaze::linear]\"; }");
 }
+
+test "borrowck settles a valid nested body once but reports an invalid one after every edit" {
+    const t = std.testing;
+    const declarations = @import("../declarations.zig");
+    const Cache = @import("../function_cache.zig").Cache;
+    const nested =
+        \\fn good() { fn valid(x: u32) -> u32 { x } valid(1); }
+        \\fn bad() { fn invalid(s: String) { drop(s); drop(s); } }
+    ;
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    var cold = try workspace.Workspace.loadFromSource(a, "example", "fn edited() -> u32 { 1 }\n" ++ nested);
+    var initial = Cache{ .a = a, .loader_symbols = cold.interner.count() };
+    var resolved = try resolve.resolveWorkspace(a, &cold);
+    _ = try check_mod.checkIncremental(a, &cold, &resolved, &initial);
+    const snapshot = initial.snapshot orelse return error.MissingSnapshot;
+
+    var session: declarations.Session = .{};
+    defer session.deinit();
+    // The three top-level bodies have no previous record to reuse here.
+    for ([_][]const u8{ "2", "3", "4" }, [_]usize{ 5, 4, 4 }) |value, checked| {
+        var invocation = std.heap.ArenaAllocator.init(t.allocator);
+        defer invocation.deinit();
+        const tmp = invocation.allocator();
+        const src = try std.fmt.allocPrint(tmp, "fn edited() -> u32 {{ {s} }}\n{s}", .{ value, nested });
+        var ws = try workspace.Workspace.loadFromSource(tmp, "example", src);
+        var cache = Cache{ .a = tmp, .session = &session };
+        var tables = try declarations.restore(&cache, &ws, snapshot) orelse return error.MissingSnapshot;
+        try check_mod.checkRestored(tmp, &ws, &tables.res, &tables.ctx, &cache);
+        try t.expectEqual(checked, cache.checked);
+        try t.expectEqual(5 - checked, cache.check_hits);
+        try t.expectEqual(1, tables.ctx.error_count);
+        try t.expectEqualStrings("use_after_move", tables.ctx.diagnostics.items[0].kind);
+    }
+}

@@ -37,6 +37,7 @@ const rehash = intern_mod.rehash;
 const inference_mod = @import("inference.zig");
 const layout_mod = @import("layout.zig");
 const generics_mod = @import("generics.zig");
+const retained_mod = @import("retained.zig");
 
 pub const SignatureName = struct { sym: SymId = .empty, name: []const u8 = "", scope: resolve.ScopeId = 0, ty: TypeId = TY_ERROR };
 
@@ -61,7 +62,13 @@ pub const TypeContext = struct {
     types: std.MultiArrayList(TypeRow) = .{},
     extra_types: std.ArrayListUnmanaged(TypeId) = .empty,
     /// Open-addressed hash-consing table storing `type_id + 1` (0 = empty).
+    /// A view indexes only its own rows, from `first_local` on. It finds the
+    /// shared ones through `inherited`, whose indexes it never writes.
     slots: []u32 = &.{},
+    inherited: ?*const TypeContext = null,
+    first_local: TypeId = 0,
+    /// Set if the columns below belong to storage that outlives this view.
+    retained: ?*retained_mod.Retained = null,
 
     // Only Iterator stores a type rather than a declaration in dyn_trait.b.
     iterator_sym: ?SymId = null,
@@ -71,7 +78,6 @@ pub const TypeContext = struct {
     uf_bound: std.ArrayListUnmanaged(TypeId) = .empty,
 
     // Struct, field, enum, and function signature SoA tables.
-    lower_structs: ?*LowerStructs = null,
     structs: std.MultiArrayList(StructRow) = .{},
     fields: std.MultiArrayList(FieldRow) = .{},
     enums: std.MultiArrayList(EnumRow) = .{},
@@ -82,7 +88,7 @@ pub const TypeContext = struct {
     bound_names: ?[4]SymId = null,
     bounds: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
     var_error: ?TypeId = null,
-    nonzero_usize: ?TypeId = null,
+    nonzero: [types_mod.TY_I128 + 1]TypeId = @splat(TY_ERROR),
     io_sink: ?TypeId = null,
     io_repeat: ?TypeId = null,
     host_types: [std.enums.values(HostType).len]?TypeId = @splat(null),
@@ -252,8 +258,15 @@ pub const TypeContext = struct {
     }
 
     pub fn lookupGeneric(self: *const TypeContext, key: GenericTypeKey) ?TypeId {
-        if (self.frozen) |base| if (base.generic_type_cache.get(key)) |ty| return ty;
-        return self.generic_type_cache.get(key);
+        var level: ?*const TypeContext = self;
+        while (level) |ctx| : (level = ctx.inherited) if (ctx.generic_type_cache.get(key)) |ty| return ty;
+        return null;
+    }
+
+    pub fn lookupBound(self: *const TypeContext, elem: TypeId) ?TypeId {
+        var level: ?*const TypeContext = self;
+        while (level) |ctx| : (level = ctx.inherited) if (ctx.bounds.get(elem)) |ty| return ty;
+        return null;
     }
 
     /// Only IDs in the frozen prefix may escape as runtime type tags.
@@ -288,57 +301,50 @@ pub const TypeContext = struct {
         return try internRaw(self, gpa, row.tag, a, b);
     }
 
-    // The owner only appends nominal rows during lowering. Retain the large
-    // immutable substitutions across waves, but refresh mutable layout data.
-    // One snapshot per worker can borrow this buffer until FIFO publication.
-    pub const LowerStructs = struct {
-        allocator: Allocator,
-        rows: std.MultiArrayList(StructRow) = .{},
-        prefix: usize = 0,
+    /// Make room before any append to a column. Retained storage has its own
+    /// allocator, and growing it with `gpa` would free it into the wrong one.
+    pub fn reserve(self: *TypeContext, gpa: Allocator, comptime table: retained_mod.Table, count: usize) Allocator.Error!void {
+        const rows = &@field(self, @tagName(table));
+        const store = self.retained orelse return rows.ensureUnusedCapacity(gpa, count);
+        try rows.ensureUnusedCapacity(store.allocator, count);
+        @field(store, @tagName(table)) = rows.*;
+    }
 
-        fn refresh(self: *LowerStructs, source: std.MultiArrayList(StructRow)) !void {
-            self.rows.len = self.prefix;
-            try self.rows.resize(self.allocator, source.len);
-            inline for (std.enums.values(std.MultiArrayList(StructRow).Field)) |tag| {
-                const start = if (tag == .subst) self.prefix else 0;
-                @memcpy(self.rows.items(tag)[start..], source.items(tag)[start..]);
-            }
-            self.prefix = source.len;
-        }
-    };
-
-    pub fn appendStruct(self: *TypeContext, gpa: Allocator, row: StructRow) !void {
-        if (self.lower_structs) |cache| {
-            try cache.rows.append(cache.allocator, row);
-            self.structs = cache.rows;
-        } else try self.structs.append(gpa, row);
+    /// Private indexes, inference bindings and diagnostics over the tables of
+    /// `self`, which must outlive the view. The caller supplies the columns.
+    pub fn overlay(self: *const TypeContext, gpa: Allocator) Allocator.Error!TypeContext {
+        std.debug.assert(self.collecting_inputs == null and self.signature_names.len == 0);
+        var local = self.*;
+        local.inherited = self;
+        local.frozen = null;
+        local.retained = null;
+        local.slots = &.{};
+        local.generic_type_cache = .empty;
+        local.bounds = .empty;
+        // Resolution compresses paths in place, even for published variables.
+        local.uf_parent = try self.uf_parent.clone(gpa);
+        local.uf_bound = try self.uf_bound.clone(gpa);
+        local.diagnostics = .empty;
+        local.diag_strings = .{};
+        local.owned_input_generics = .empty;
+        return local;
     }
 
     /// One worker's view of a frozen wave. Signatures, parameters, their
     /// generic names and the item index are immutable after type checking.
     /// Allocate in the worker arena and reset it instead of calling deinit,
     /// which would free those borrowed tables. New IDs are local to this view.
-    pub fn lowerSnapshot(self: *const TypeContext, gpa: Allocator, cache: ?*LowerStructs) Allocator.Error!TypeContext {
-        std.debug.assert(self.collecting_inputs == null and self.signature_names.len == 0);
-        var local = self.*;
+    /// One snapshot per worker can use `store`, until its next snapshot.
+    pub fn lowerSnapshot(self: *const TypeContext, gpa: Allocator, store: ?*retained_mod.Retained) Allocator.Error!TypeContext {
+        var local = try self.overlay(gpa);
         local.frozen = self;
-        local.lower_structs = cache;
-        if (cache) |rows| {
-            try rows.refresh(self.structs);
-            local.structs = rows.rows;
-        } else local.structs = try self.structs.clone(gpa);
-        local.generic_type_cache = .empty;
-        local.slots = try gpa.dupe(u32, self.slots);
-        inline for (.{
-            "types",                    "extra_types", "uf_parent",     "uf_bound",
-            "fields",                   "enums",       "enum_variants", "enum_payload_tys",
-            "enum_payload_field_names", "bounds",
-        }) |field| {
-            @field(local, field) = try @field(self, field).clone(gpa);
+        local.first_local = @intCast(self.types.len);
+        if (store) |columns| {
+            try columns.refresh(self);
+            columns.install(&local);
+        } else inline for (retained_mod.tables) |table| {
+            @field(local, @tagName(table)) = try @field(self, @tagName(table)).clone(gpa);
         }
-        local.diagnostics = .empty;
-        local.diag_strings = .{};
-        local.owned_input_generics = .empty;
         return local;
     }
 
@@ -351,6 +357,7 @@ pub const TypeContext = struct {
     }
 
     pub fn deinit(self: *TypeContext, gpa: Allocator) void {
+        std.debug.assert(self.inherited == null);
         self.diagnostics.deinit(gpa);
         self.diag_strings.promote(gpa).deinit();
         self.types.deinit(gpa);
@@ -411,8 +418,18 @@ pub const TypeContext = struct {
         return intern_mod.internPathComponent(self, gpa, ws);
     }
 
-    pub fn internNonZeroUsize(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace) !TypeId {
-        return intern_mod.internNonZeroUsize(self, gpa, ws);
+    pub fn nonZeroScalar(name: []const u8) ?TypeId {
+        if (!std.mem.startsWith(u8, name, "NonZero")) return null;
+        const suffix = name["NonZero".len..];
+        if (suffix.len == 0 or suffix.len > "Usize".len or (suffix[0] != 'U' and suffix[0] != 'I')) return null;
+        var primitive: ["Usize".len]u8 = undefined;
+        primitive[0] = std.ascii.toLower(suffix[0]);
+        @memcpy(primitive[1..suffix.len], suffix[1..]);
+        return builtins_mod.primitiveFromName(primitive[0..suffix.len]);
+    }
+
+    pub fn internNonZero(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace, inner: TypeId) !TypeId {
+        return intern_mod.internNonZero(self, gpa, ws, inner);
     }
 
     pub fn internVarError(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace) !TypeId {
@@ -730,8 +747,9 @@ test "lower snapshots discard local nominal rows and refresh layout at publicati
     const gpa = std.testing.allocator;
     var owner = try TypeContext.init(gpa);
     defer owner.deinit(gpa);
-    var cache = TypeContext.LowerStructs{ .allocator = gpa };
-    defer cache.rows.deinit(gpa);
+    var columns = std.heap.ArenaAllocator.init(gpa);
+    defer columns.deinit();
+    var cache = retained_mod.Retained{ .allocator = columns.allocator() };
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -749,4 +767,55 @@ test "lower snapshots discard local nominal rows and refresh layout at publicati
     try std.testing.expectEqualSlices(u32, &.{ 8, 4 }, next.structs.items(.size));
     try std.testing.expectEqual(TY_U64, next.structs.items(.subst)[0].self_ty);
     try std.testing.expectEqual(types_mod.TY_U32, next.structs.items(.subst)[1].self_ty);
+}
+
+test "successive borrows drop private rows and share published types with workers" {
+    const t = std.testing;
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    var owner = try TypeContext.init(a);
+    const vec = try owner.internVec(a, TY_U64);
+    const pair = try owner.internTuple(a, &.{ vec, TY_U8 });
+    const unfinished = try owner.createAnonStruct(a, .empty, &.{.empty}, &.{vec});
+    owner.structs.items(.layout_state)[0] = .pending;
+    owner.structs.items(.size)[0] = 0;
+    owner.fields.items(.size)[0] = 0;
+    const published = owner.types.len;
+    const key = GenericTypeKey{ .item_id = 7 };
+    var checkpoint = try retained_mod.Checkpoint.init(a, &owner);
+
+    for (0..2) |_| {
+        var invocation = std.heap.ArenaAllocator.init(t.allocator);
+        defer invocation.deinit();
+        const tmp = invocation.allocator();
+        var view = try checkpoint.view(&owner, tmp);
+        try t.expectEqual(published, view.types.len);
+        try t.expectEqual(1, view.structs.len);
+        try t.expectEqual(.pending, view.structs.items(.layout_state)[0]);
+        try t.expectEqual(0, view.fields.items(.size)[0]);
+        try t.expectEqual(null, view.lookupGeneric(key));
+
+        const local = try view.internOption(tmp, vec);
+        try t.expectEqual(published, local);
+        try view.generic_type_cache.put(tmp, key, local);
+        try t.expectEqual(24, view.layoutOf(unfinished).size);
+        // Outgrow the published columns and the private index.
+        for (0..512) |n| {
+            const array = try view.internArray(tmp, local, @intCast(n));
+            _ = try view.createAnonStruct(tmp, .empty, &.{.empty}, &.{array});
+        }
+        try t.expectEqual(pair, try view.internTuple(tmp, &.{ vec, TY_U8 }));
+        try t.expectEqual(local, try view.internOption(tmp, vec));
+
+        var worker = try view.lowerSnapshot(tmp, null);
+        try t.expectEqual(vec, try worker.internVec(tmp, TY_U64));
+        try t.expectEqual(local, try worker.internOption(tmp, vec));
+        try t.expectEqual(local, worker.lookupGeneric(key));
+        const private = try worker.internBox(tmp, local);
+        try t.expectEqual(view.types.len, private);
+        // The owner can publish a different type under the same number.
+        try t.expectEqual(private, try view.internWeak(tmp, local));
+        try t.expectEqual(private + 1, try worker.internWeak(tmp, local));
+    }
 }

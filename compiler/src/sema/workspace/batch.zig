@@ -8,6 +8,7 @@ const lexer = @import("../../front/lexer.zig");
 const parser = @import("../../front/parser/mod.zig");
 const manifest = @import("../../front/manifest.zig");
 const macro = @import("../../front/macro/mod.zig");
+const lang = @import("../../lang/mod.zig");
 const SourceFileRow = @import("mod.zig").SourceFileRow;
 const LoadOptions = @import("mod.zig").LoadOptions;
 const Workspace = @import("mod.zig").Workspace;
@@ -45,7 +46,17 @@ pub const Batch = struct {
     scope: ?*registry.Registry = null,
     snapshots: []Snapshot = &.{},
     ws: *Workspace = undefined,
-    const Input = struct { path: []u8, owner: ?u32 = null, data: []u8 = &.{}, digest: cas.ContentId = undefined, expected: ?cas.ContentId = null, size: usize = 0, expand: macro.MacroEngine.Expansion = .none };
+    const Input = struct {
+        path: []u8,
+        owner: ?u32 = null,
+        data: []u8 = &.{},
+        digest: cas.ContentId = undefined,
+        stamp_matches: bool = false,
+        local_hit: bool = false,
+        cached: ?*const SourceFileRow = null,
+        size: usize = 0,
+        expand: macro.MacroEngine.Expansion = .none,
+    };
     const Entry = struct { path: []u8, directory: bool, stamp: ?struct { size: u64, digest: cas.ContentId } = null };
     const Task = struct {
         entry: Entry,
@@ -56,8 +67,36 @@ pub const Batch = struct {
     pub fn parseFile(self: *Batch, alloc: Allocator, idx: usize) !SourceFileRow {
         const path = self.files[idx].path;
         const input = &self.files[idx];
-        if (self.scope != null) {
+        const observed = self.scope != null and self.ws.observations != null;
+        var reads = macro.Observations{ .arena = alloc, .forward = self.ws.observations };
+        if (observed) {
+            // Read before Blaze lowering too: a hit must not repeat any local pass.
+            const raw = try self.dir.readFileAlloc(self.io, path, alloc, .limited(32 * 1024 * 1024));
+            const digest = cas.hashRaw(raw);
+            if (input.cached) |cached| {
+                if (cas.idEql(input.digest, digest)) {
+                    alloc.free(raw);
+                    input.local_hit = true;
+                    // Mutable snapshots store the input digest, not the
+                    // rendered content ID. Hash in parallel with other reads.
+                    var row = cached.*;
+                    row.content_id = cas.hashDomain("blaze.src.v1", row.src);
+                    return row;
+                }
+            }
+            input.digest = digest;
+            input.data = raw;
+            if (std.mem.endsWith(u8, path, ".bl")) {
+                if (try lang.expandBlazeSource(alloc, path, raw)) |expanded| {
+                    // Blaze embeds read outside the macro observation hooks.
+                    if (std.mem.find(u8, raw, "include_str") != null or std.mem.find(u8, raw, "include_bytes") != null) reads.skip();
+                    input.data = expanded;
+                }
+            }
+        } else if (self.scope != null) {
             input.data = try readStamped(self.dir, self.io, alloc, path, &input.digest);
+        }
+        if (self.scope != null) {
             input.expand = macro.MacroEngine.expansion(input.data);
         }
         const owner = input.owner orelse matchOwningCrate(path, self.members);
@@ -65,7 +104,21 @@ pub const Batch = struct {
         const nested = input.expand != .none and rel.len != 0;
         const base = if (nested) try std.fs.path.join(alloc, &.{ self.base_dir, rel }) else self.base_dir;
         defer if (nested) alloc.free(base);
-        return parseSource(alloc, input.data, owner, &self.members[owner].cfg, self.compute_content_hashes, if (self.scope != null) &input.digest else null, if (input.expand == .none) null else .{ .io = self.io, .base_dir = base, .file_path = path }, .{ .indexed = &self.results[idx].compile_error });
+        const expansion: ?macro.ExpandOptions = if (input.expand == .none) null else .{
+            .io = self.io,
+            .base_dir = base,
+            .file_path = path,
+            .observations = if (observed) &reads else self.ws.observations,
+        };
+        const stamp = if (self.scope != null and !observed) &input.digest else null;
+        const row = try parseSource(alloc, input.data, owner, &self.members[owner].cfg, self.compute_content_hashes or observed, stamp, expansion, .{ .indexed = .{
+            .failure = &self.results[idx].compile_error,
+            .cached = input.cached,
+        } });
+        // A read (even a negative probe) must be replayed on the next load.
+        // Distinguish those rows from directly reusable raw content hashes.
+        if (observed and reads.incomplete.load(.monotonic)) input.digest = cas.hashDomain("batch.external.v1", &input.digest);
+        return row;
     }
 
     fn manifests(self: *Batch) !void {
@@ -225,7 +278,10 @@ pub const Batch = struct {
         @memset(self.results, .{});
         var parse = Parse{ .batch = self, .order = try tmp.alloc(usize, n) };
         self.ws = ws;
-        if (self.scope != null) try restore(self, tmp, pool, gpa, opts);
+        defer for (self.snapshots) |snap| {
+            if (snap.pending) |pending| pending.deinit();
+        };
+        if (self.scope != null) try restore(self, tmp, pool, opts);
         var count: usize = 0;
         for (self.results, 0..) |result, i| {
             if (result.failure) |err| return err;
@@ -251,27 +307,52 @@ pub const Batch = struct {
             }
         }.larger);
         pool.parallelForLpt(count, &parse, Parse.work);
+        for (self.snapshots) |*snap| try snap.retainBorrowed(self, gpa);
     }
 };
 
 // Indexed sources may be unreachable. Delay their diagnostics until target
 // selection. A disk walk follows reachable modules and fails immediately.
 const ParseMode = union(enum) {
-    indexed: *bool,
+    indexed: struct { failure: *bool, cached: ?*const SourceFileRow },
     disk: ?*std.heap.ArenaAllocator,
 };
 
 pub fn parseDisk(alloc: Allocator, scratch: ?*std.heap.ArenaAllocator, io: std.Io, ws: *const Workspace, owner: u32, path: []const u8, cfg: *const macro.CfgEnv, digest: ?*cas.ContentId) !SourceFileRow {
-    const raw = try readStamped(std.Io.Dir.cwd(), io, alloc, path, digest);
+    // The first import wave may discover additional disk modules. Recheck
+    // their actual inputs (including Blaze lowering) before borrowing a parse.
+    const generation = if (owner >= ws.indexed_crates and ws.observations != null) ws.late_dependencies else null;
+    const capture = generation != null and !generation.?.committed;
+    const storage = if (capture) generation.?.late_arena.allocator() else alloc;
+    const raw = try readStamped(std.Io.Dir.cwd(), io, storage, path, digest);
+    const key = if (generation != null) @import("cache.zig").depPackKey(&.{ .name = path, .version = "" }, "late", cfg.*, ws.include_tests) else undefined;
+    if (generation) |gen| if (gen.committed) {
+        if (gen.late.getPtr(key)) |saved| {
+            if (std.mem.eql(u8, saved.input, raw)) return saved.row.borrowForDiscovery(alloc, .empty, owner);
+        }
+    };
     const expand = macro.MacroEngine.expansion(raw) != .none or std.mem.find(u8, raw, "macro_use") != null;
-    return parseSource(alloc, raw, owner, cfg, ws.compute_content_hashes, digest, if (expand) .{ .io = io, .base_dir = std.fs.path.dirname(path) orelse "." } else null, .{ .disk = scratch });
+    var reads = macro.Observations{ .arena = alloc, .forward = ws.observations };
+    var temporary = std.heap.ArenaAllocator.init(alloc);
+    defer if (capture) temporary.deinit();
+    const row = try parseSource(storage, raw, owner, cfg, ws.compute_content_hashes or capture, digest, if (expand) .{
+        .io = io,
+        .base_dir = std.fs.path.dirname(path) orelse ".",
+        .observations = if (capture) &reads else ws.observations,
+    } else null, .{ .disk = if (capture) &temporary else scratch });
+    // Re-run external reads and negative probes on every load. A failed
+    // publication discards the entire uncommitted generation.
+    if (!capture) return row;
+    if (!reads.incomplete.load(.monotonic)) try generation.?.late.put(storage, key, .{ .input = raw, .row = row });
+    return row.borrowForDiscovery(alloc, .empty, owner);
 }
 
 fn parseSource(alloc: Allocator, raw: []u8, owner: u32, cfg: *const macro.CfgEnv, hash: bool, digest: ?*cas.ContentId, expansion: ?macro.ExpandOptions, mode: ParseMode) !SourceFileRow {
     var data = raw;
-    var lexed = try lexer.lex(alloc, raw);
-    errdefer lexed.deinit(alloc);
+    var lexed: ?lexer.LexResult = null;
+    errdefer if (lexed) |*tokens| tokens.deinit(alloc);
     if (expansion) |opts| {
+        lexed = try lexer.lex(alloc, raw);
         const scratch = switch (mode) {
             .disk => |arena| arena,
             .indexed => null,
@@ -280,11 +361,11 @@ fn parseSource(alloc: Allocator, raw: []u8, owner: u32, cfg: *const macro.CfgEnv
         defer if (scratch) |arena| {
             _ = arena.reset(.retain_capacity);
         };
-        const output = macro.MacroEngine.expandLexed(tmp, raw, &lexed.tokens, cfg, opts) catch |err| switch (err) {
+        const output = macro.MacroEngine.expandLexed(tmp, raw, &lexed.?.tokens, cfg, opts) catch |err| switch (err) {
             error.CompileError => switch (mode) {
                 .disk => return err,
-                .indexed => |failure| blk: {
-                    failure.* = true;
+                .indexed => |indexed| blk: {
+                    indexed.failure.* = true;
                     break :blk null;
                 },
             },
@@ -292,14 +373,29 @@ fn parseSource(alloc: Allocator, raw: []u8, owner: u32, cfg: *const macro.CfgEnv
         };
         if (output) |expanded| {
             data = if (scratch != null) try alloc.dupe(u8, expanded) else expanded;
-            const replacement = try lexer.lex(alloc, data);
-            lexed.deinit(alloc);
-            lexed = replacement;
+            lexed.?.deinit(alloc);
+            lexed = null;
         }
     }
+    const content_id = if (hash) cas.hashDomain("blaze.src.v1", data) else cas.zero_id;
     if (digest) |out| {
-        if (externalInput(raw, cfg.*)) out.* = cas.hashRaw(&(out.* ++ cas.hashRaw(data)));
+        if (externalInput(raw, cfg.*)) {
+            out.* = cas.hashRaw(&(out.* ++ cas.hashRaw(data)));
+        }
     }
-    const ast = try parser.parseWithCfg(alloc, data, &lexed.tokens, cfg);
-    return .{ .path = .empty, .crate_id = owner, .src = data, .lexed = lexed, .ast = ast, .content_id = if (hash) cas.hashDomain("blaze.src.v1", data) else cas.zero_id, .owns_src = true, .batch_owned = true };
+    // A cached row can contain another module's macro output. Only the
+    // exact same local rendering is a valid input to a fresh module walk.
+    if (mode == .indexed) {
+        if (mode.indexed.cached) |row| {
+            if (!mode.indexed.failure.* and std.mem.eql(u8, data, row.src)) {
+                if (lexed) |*tokens| tokens.deinit(alloc);
+                var borrowed = row.*;
+                borrowed.content_id = content_id;
+                return borrowed;
+            }
+        }
+    }
+    if (lexed == null) lexed = try lexer.lex(alloc, data);
+    const ast = try parser.parseWithCfg(alloc, data, &lexed.?.tokens, cfg);
+    return .{ .path = .empty, .crate_id = owner, .src = data, .lexed = lexed.?, .ast = ast, .content_id = content_id, .owns_src = true, .batch_owned = true };
 }

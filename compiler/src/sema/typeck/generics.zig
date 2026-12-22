@@ -285,7 +285,8 @@ pub fn instantiateGenericType(
     if (kind == .struct_def or kind == .union_def) {
         const repr = def_ast.reprs.get(def_node) orelse parser.Repr{};
         const sid: StructId = @intCast(ctx.structs.len);
-        try ctx.appendStruct(gpa, .{
+        try ctx.reserve(gpa, .structs, 1);
+        ctx.structs.appendAssumeCapacity(.{
             .item_id = item_id,
             .name = res.items.items(.name)[item_id],
             .is_tuple = false,
@@ -311,7 +312,8 @@ pub fn instantiateGenericType(
             if (!def_ast.cfg_disabled_nodes.contains(fn_node)) enabled_fields += 1;
         }
         const f_start: u32 = @intCast(ctx.fields.len);
-        try ctx.fields.resize(gpa, ctx.fields.len + enabled_fields);
+        try ctx.reserve(gpa, .fields, enabled_fields);
+        ctx.fields.len += enabled_fields;
         var is_tuple = false;
         var field_idx: usize = f_start;
         for (field_nodes) |fn_node| {
@@ -343,7 +345,8 @@ pub fn instantiateGenericType(
         const span_s = def_ast.nodes.items(.lhs)[def_node];
         const span_e = def_ast.nodes.items(.rhs)[def_node];
         const var_nodes = def_ast.extra_data.items[span_s..span_e];
-        try ctx.enums.append(gpa, .{
+        try ctx.reserve(gpa, .enums, 1);
+        ctx.enums.appendAssumeCapacity(.{
             .item_id = item_id,
             .name = res.items.items(.name)[item_id],
             .variant_start = 0,
@@ -367,7 +370,8 @@ pub fn instantiateGenericType(
         }
         // Reserve contiguous rows before resolving payloads can instantiate nested enums.
         const v_start: u32 = @intCast(ctx.enum_variants.len);
-        try ctx.enum_variants.resize(gpa, ctx.enum_variants.len + enabled_vars);
+        try ctx.reserve(gpa, .enum_variants, enabled_vars);
+        ctx.enum_variants.len += enabled_vars;
         var next_discr: u64 = 0;
         var v_rel_idx: usize = 0;
         for (var_nodes) |vnode| {
@@ -388,8 +392,10 @@ pub fn instantiateGenericType(
             for (p_nodes) |ptn| {
                 if (!def_ast.cfg_disabled_nodes.contains(ptn)) enabled_payloads += 1;
             }
-            try ctx.enum_payload_tys.resize(gpa, p_start + enabled_payloads);
-            try ctx.enum_payload_field_names.resize(gpa, p_start + enabled_payloads);
+            try ctx.reserve(gpa, .enum_payload_tys, enabled_payloads);
+            try ctx.reserve(gpa, .enum_payload_field_names, enabled_payloads);
+            ctx.enum_payload_tys.items.len += enabled_payloads;
+            ctx.enum_payload_field_names.items.len += enabled_payloads;
             var out_pidx: usize = 0;
             for (p_nodes, 0..) |ptn, pidx| {
                 if (def_ast.cfg_disabled_nodes.contains(ptn)) continue;
@@ -408,6 +414,7 @@ pub fn instantiateGenericType(
                 .payload_start = p_start,
                 .payload_len = @intCast(enabled_payloads),
                 .is_struct = f_names_opt != null,
+                .is_tuple = def_lexed.tokens.items(.tag)[vtok + 1] == .l_paren,
             });
             next_discr +%= 1;
             v_rel_idx += 1;

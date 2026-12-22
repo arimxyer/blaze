@@ -260,7 +260,7 @@ pub fn lockedDep(self: *CargoGraph, pkg: *const Package, dep: manifest.Dependenc
     return found;
 }
 
-pub fn registryDir(self: *CargoGraph, paths: @import("mod.zig").LoadOptions.CargoPaths, pkg: *const manifest.LockPackage) ![]const u8 {
+pub fn indexRegistries(self: *CargoGraph, paths: @import("mod.zig").LoadOptions.CargoPaths) !void {
     if (self.registry_dirs.items.len == 0) {
         const home = paths.cargo_home orelse try std.fs.path.join(self.tmp, &.{ paths.home orelse return error.MissingCargoHome, ".cargo" });
         const src = try std.fs.path.join(self.tmp, &.{ home, "registry", "src" });
@@ -271,6 +271,10 @@ pub fn registryDir(self: *CargoGraph, paths: @import("mod.zig").LoadOptions.Carg
             if (entry.kind == .directory) try self.registry_dirs.append(self.tmp, try std.fs.path.join(self.tmp, &.{ src, entry.name }));
         }
     }
+}
+
+pub fn registryDir(self: *CargoGraph, paths: @import("mod.zig").LoadOptions.CargoPaths, pkg: *const manifest.LockPackage) ![]const u8 {
+    try indexRegistries(self, paths);
     if (std.mem.findAny(u8, pkg.name, "/\\") != null or std.mem.findAny(u8, pkg.version, "/\\") != null)
         return error.InvalidLockedPackage;
     const leaf = try std.fmt.allocPrint(self.tmp, "{s}-{s}", .{ pkg.name, pkg.version });
@@ -305,9 +309,13 @@ fn readRaw(self: *CargoGraph, dir: []const u8) !?manifest.Manifest {
     entry.value_ptr.* = null;
     const path = try std.fs.path.join(self.tmp, &.{ dir, "Cargo.toml" });
     const data = readFileAnyPath(self.tmp, self.io, path) catch |err| switch (err) {
-        error.FileNotFound => return null,
+        error.FileNotFound => {
+            if (self.observations) |obs| obs.file(self.io, path, null);
+            return null;
+        },
         else => return err,
     };
+    if (self.observations) |obs| obs.file(self.io, path, data);
     entry.value_ptr.* = try manifest.parse(self.tmp, data);
     return entry.value_ptr.*;
 }
@@ -319,7 +327,9 @@ pub fn register(self: *CargoGraph, dir: []const u8, m: manifest.Manifest) !void 
 }
 pub fn canonical(self: *CargoGraph, path: []const u8) ![]const u8 {
     if (self.dirs.getKey(path)) |known| return known;
-    return std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.tmp);
+    const full = try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.tmp);
+    if (self.observations) |obs| try obs.alias(self.io, path, full);
+    return full;
 }
 
 pub fn depDir(self: *CargoGraph, pkg: *const Package, dep: *manifest.Dependency) !?[]const u8 {

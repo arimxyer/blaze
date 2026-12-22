@@ -72,6 +72,8 @@ pub const TypeContext = context.TypeContext;
 
 const check = @import("typeck/check.zig");
 pub const checkWorkspace = check.checkWorkspace;
+pub const checkIncremental = check.checkIncremental;
+pub const checkRestored = check.checkRestored;
 pub const extractPatNameSym = check.extractPatNameSym;
 pub const extractPatNameInAst = check.extractPatNameInAst;
 

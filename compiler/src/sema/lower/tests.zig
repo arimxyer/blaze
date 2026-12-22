@@ -62,6 +62,55 @@ comptime {
     _ = @import("tests/stdlib.zig");
 }
 
+test "watch lowering keeps local method symbols but selects the current tests" {
+    const declarations = @import("../declarations.zig");
+    const Cache = @import("../function_cache.zig").Cache;
+    const t = std.testing;
+    const tests =
+        \\#[test] fn plain() {}
+        \\#[test] fn local() {
+        \\    struct Local;
+        \\    impl Local { fn local_value(&self) -> u32 { answer() } }
+        \\    let n = Local.local_value();
+        \\}
+    ;
+    const source = "fn answer() -> u32 { 41 }\n" ++ tests;
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    var cold = try workspace.Workspace.loadFromSourceWithOptions(a, t.io, "watch", source, .{ .include_tests = true });
+    var initial = Cache{ .a = a, .loader_symbols = cold.interner.count() };
+    var resolved = try resolve.resolveWorkspace(a, &cold);
+    _ = try typeck.checkIncremental(a, &cold, &resolved, &initial);
+    const snapshot = initial.snapshot orelse return error.MissingSnapshot;
+
+    var session: declarations.Session = .{};
+    defer session.deinit();
+    // Destroy the first invocation, including its filtered list and symbol
+    // overlay, before reaching the block-local method for the first time.
+    for ([_][]const u8{ source, "fn answer() -> u32 { 42 }\n" ++ tests }, [_][]const u8{ "plain", "local" }) |src, selected| {
+        var invocation = std.heap.ArenaAllocator.init(t.allocator);
+        defer invocation.deinit();
+        const tmp = invocation.allocator();
+        var ws = try workspace.Workspace.loadFromSourceWithOptions(tmp, t.io, "watch", src, .{ .include_tests = true });
+        var cache = Cache{ .a = tmp, .session = &session };
+        var tables = try declarations.restore(&cache, &ws, snapshot) orelse return error.MissingSnapshot;
+        try typeck.checkRestored(tmp, &ws, &tables.res, &tables.ctx, &cache);
+        const entries = &tables.res.test_items;
+        for (entries.items) |entry| {
+            if (!std.mem.endsWith(u8, entry.qualified_name, selected)) continue;
+            entries.items[0] = entry;
+            entries.items.len = 1;
+            break;
+        } else return error.MissingTest;
+        var out = try lowerWorkspace(tmp, &ws, &tables.res, &tables.ctx, .{ .test_mode = true, .function_cache = &cache });
+        defer out.deinit(tmp);
+        try t.expectEqual(1, out.test_fns.items.len);
+        try t.expectEqualStrings(entries.items[0].qualified_name, out.test_fns.items[0].name);
+        try t.expectEqual(std.mem.eql(u8, selected, "local"), out.findFn(&ws, "answer") != null);
+    }
+}
+
 test "lower wavefront and on-demand bodies preserve serial SSA and discovery order" {
     const gpa = std.heap.smp_allocator;
     const source =

@@ -53,17 +53,18 @@ const Job = struct {
     defs: bool = false,
     failure: ?anyerror = null,
     key: ?registry.Key = null,
+    binding: ?struct { key: cas.ContentId, id: cas.ContentId } = null,
     tier: SysrootTier = undefined,
     pack: ?registry.Pack = null,
     mapped: ?registry.Pending = null,
     heap: ?registry.Heap = null,
     heap_key: ?cas.ContentId = null,
 
-    fn probe(self: *Job, opts: api.LoadOptions, shared: ?registry.Registry) !void {
+    fn prepare(self: *Job, opts: api.LoadOptions, shared: ?registry.Registry) !?cas.ContentId {
         const pkg = self.spec.locked orelse {
             if (opts.heap_policy == .all and shared != null and shared.?.heaps)
                 self.heap_key = opts.snapshotSlot("modules.stat.v1", self.spec.root_path, self.spec.name, self.spec.cfg);
-            return;
+            return null;
         };
         const checksum = pkg.checksum orelse return error.MissingRegistryChecksum;
         if (checksum.len == 0) return error.MissingRegistryChecksum;
@@ -79,13 +80,12 @@ const Job = struct {
             .crate_name = pkg.name,
             .version = pkg.version,
             .source_blake3 = if (crates_io) source else cas.hashDomain("blaze.other.registry.v1", &(cas.hashRaw(pkg.source orelse "") ++ source)),
-            .features_hash = api.depPackKey(pkg, checksum, self.spec.cfg, opts.include_tests),
+            .features_hash = api.depPackKey(pkg, checksum, self.spec.cfg, self.spec.cfg.is_test),
             .target_triple = opts.target,
         };
         const key = self.key.?.valId();
         if (crates_io and scope.heaps) self.heap_key = registry.identity(key, self.spec.root_path);
-        self.pack = try scope.get(self.key.?);
-        if (self.pack) |pack| self.tier = pack.tier;
+        return key;
     }
     fn write(self: *Job, scope: *const registry.Registry, ws: *const Workspace) !void {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
@@ -99,7 +99,7 @@ const Job = struct {
         // Interface-only hits have no source rows. Keep the exported rules after the tier byte.
         var payload: std.ArrayListUnmanaged(u8) = .empty;
         try payload.append(tmp, @backingInt(crate.sysroot_tier));
-        for (0..crate.file_len) |i| try api.appendMacroExports(tmp, &payload, ws.files.get(crate.file_start + i), ws.include_tests);
+        for (0..crate.file_len) |i| try api.appendMacroExports(tmp, &payload, ws.files.get(crate.file_start + i), self.spec.cfg.is_test);
         try entries.append(tmp, .{ .item_name = registry.metadata, .sig_hash = key, .export_slice = payload.items });
         for (0..crate.file_len) |i| try api.appendDepExports(tmp, &entries, &names, ws, crate.file_start + i, i);
 
@@ -108,9 +108,10 @@ const Job = struct {
 
     // Isolate generated modules and all mutable symbol tables until join.
     fn expand(self: *Job, a: Allocator, io: std.Io, ws: *const Workspace) !void {
-        self.local = try Workspace.initEmpty(a, ws.include_tests);
+        self.local = try Workspace.initEmpty(a, self.spec.cfg.is_test);
         const local = &self.local.?;
         local.compute_content_hashes = ws.compute_content_hashes;
+        local.observations = ws.observations;
         try local.files.ensureTotalCapacity(a, self.paths.count());
         try local.mod_files.ensureTotalCapacity(a, self.paths.count());
         _ = try self.root.?.emit(a, local, 0);
@@ -217,11 +218,11 @@ const Node = struct {
         if (self.depth >= 16) return;
         const base = std.fs.path.basename(self.path);
         for (ast.rootItems()) |n| {
-            const name = discovery.moduleName(ast, lexed, data, n, ws.include_tests, .skip) orelse continue;
+            const name = discovery.moduleName(ast, lexed, data, n, self.job.spec.cfg.is_test, .skip) orelse continue;
             const file = if (ast.module_paths.get(n)) |custom| blk: {
                 const path = try std.fs.path.resolveAlloc(a, &.{ dir, custom });
                 break :blk discovery.Located{ .path = path, .size = (try std.Io.Dir.cwd().statFile(io, path, .{})).size };
-            } else try discovery.locate(a, io, dir, base, self.depth == 0, name) orelse continue;
+            } else try discovery.locate(a, io, dir, base, self.depth == 0, name, ws.observations) orelse continue;
             try self.children.append(a, .{ .index = n, .path = file.path, .size = file.size });
         }
     }
@@ -256,10 +257,13 @@ const Tasks = struct {
 
     fn probe(self: *Tasks, i: usize, w: *Worker) void {
         const job = &self.jobs[i];
-        job.probe(self.opts, self.scope) catch |err| {
-            job.failure = err;
-            return;
-        };
+        if (job.binding) |binding| {
+            job.pack = self.scope.?.openPack(binding.key, binding.id) catch |err| {
+                job.failure = err;
+                return;
+            };
+            job.tier = job.pack.?.tier;
+        }
         if (job.pack != null and self.opts.dep_interface_only) return;
         if (job.heap_key) |key| {
             const a = self.ws.shards[w.worker_id].allocator();
@@ -326,7 +330,7 @@ const Validation = struct {
         if (!cas.idEql(stamp, file.digest)) {
             const data = try api.readSource(.cwd(), io, a, path);
             if (!api.externalInput(data, job.spec.cfg)) return;
-            const expanded = try macro.MacroEngine.expandSource(a, data, &job.spec.cfg, .{ .io = io, .base_dir = std.fs.path.dirname(path) orelse "." }) orelse data;
+            const expanded = try macro.MacroEngine.expandSource(a, data, &job.spec.cfg, .{ .io = io, .base_dir = std.fs.path.dirname(path) orelse ".", .observations = ws.observations }) orelse data;
             if (!cas.idEql(cas.hashRaw(&(stamp ++ cas.hashRaw(expanded))), file.digest)) return;
         }
         var node = Node{ .job = job, .path = path, .size = stat.size, .depth = if (self.index == 0) 0 else 1, .best_depth = 0, .parsed = true, .row = file.row };
@@ -567,7 +571,6 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     const jobs = try tmp.alloc(Job, specs.len);
     for (jobs, specs) |*job, spec| {
         job.* = .{ .spec = spec };
-        job.spec.cfg.is_test = ws.include_tests;
     }
     defer for (jobs) |*job| {
         if (job.mapped) |mapped| mapped.deinit();
@@ -588,6 +591,21 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
         break;
     }
     defer if (tasks.scope) |*scope| scope.close();
+    // Read one consistent journal generation for the whole workspace.
+    // Keep verification and mapping of individual packs on the workers.
+    var keys: std.ArrayList(cas.ContentId) = .empty;
+    for (jobs) |*job| {
+        if (try job.prepare(opts, tasks.scope)) |key| try keys.append(tmp, key);
+    }
+    if (keys.items.len != 0) {
+        const ids = try tmp.alloc(?cas.ContentId, keys.items.len);
+        try @import("../store/journal.zig").lookupMany(tmp, io, tasks.scope.?.storage.dir, keys.items, ids);
+        var next: usize = 0;
+        for (jobs) |*job| if (job.key != null) {
+            if (ids[next]) |id| job.binding = .{ .key = keys.items[next], .id = id };
+            next += 1;
+        };
+    }
     pool.parallelFor(jobs.len, &tasks, Tasks.probe);
     const parse_start = std.Io.Clock.awake.now(io);
     ws.dep_probe_ns = probe_start.durationTo(parse_start).nanoseconds;

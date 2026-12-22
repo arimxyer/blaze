@@ -35,19 +35,12 @@ pub const Demand = struct {
         const res = &self.res;
         const ws = self.ws;
         out.array_methods_start = res.items.len;
-        try @import("../sema/lower/traits.zig").registerArrays(gpa, ws, res);
+        try @import("../sema/lower/traits.zig").registerArrays(gpa, ws, res, .{ .allocator = gpa });
         self.cloned = res.items.len != out.array_methods_start;
         const kinds = res.items.items(.kind);
         const names = res.items.items(.name);
         const file_ids = res.items.items(.file_id);
         const ast_nodes = res.items.items(.ast_node);
-        // Preserve distinct impls for T, &T and &mut T under the same nominal owner.
-        if (ws.interner.lookup("into_iter")) |method| {
-            for (names, 0..) |name, i| {
-                if (name == method and kinds[i] == .method_def)
-                    try out.into_iter_items.put(gpa, .{ .file = file_ids[i], .node = ast_nodes[i] }, @intCast(i));
-            }
-        }
 
         // 1. Discover `main` in root crate (crate 0), preferring crate 0 root file.
         var main_item: ?ItemId = null;

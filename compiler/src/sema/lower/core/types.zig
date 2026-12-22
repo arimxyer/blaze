@@ -28,6 +28,7 @@ pub const Diagnostic = typeck.Diagnostic;
 pub const writeJsonDiagnostic = typeck.writeJsonDiagnostic;
 
 pub const LowerOptions = struct {
+    function_cache: ?*@import("../../function_cache.zig").Cache = null,
     jobs: u32 = 0,
     collect_errors: u32 = 1,
     json_errors: bool = false,
@@ -197,7 +198,10 @@ pub const StructuralOp = enum { clone, eq, debug, drop };
 const BodyScanSlice = struct { slot_start: u32, slot_len: u32, mut_start: u32, mut_len: u32 };
 pub const LoweredModule = struct {
     pub const published: FnId = 1 << 31;
-    pub const StructuralKey = struct { op: StructuralOp, ty: TypeId };
+    pub const StructuralKey = struct {
+        ty: TypeId,
+        op: union(enum) { structural: StructuralOp, constructor: u32 },
+    };
     pub const VtableSlotKey = struct { trait_item: ItemId, slot: u32 };
     pub const LazyVtable = struct {
         trait_item: ItemId,
@@ -217,8 +221,6 @@ pub const LoweredModule = struct {
     diagnostics: std.ArrayListUnmanaged(Diagnostic) = .empty,
     diag_strings: std.ArrayListUnmanaged([]u8) = .empty,
     reported_single: bool = false,
-
-    into_iter_items: std.AutoHashMapUnmanaged(struct { file: FileId, node: NodeIndex }, ItemId) = .empty,
 
     macro_asts: std.ArrayListUnmanaged(*parser.Ast) = .empty,
     lazy_vtables: std.ArrayListUnmanaged(LazyVtable) = .empty,
@@ -258,6 +260,11 @@ pub const LoweredModule = struct {
     byte_matches_ty: ?TypeId = null,
     bytes_eq_fn: ?FnId = null,
     validate_utf8_fn: ?FnId = null,
+
+    pub fn structuralFn(self: *const LoweredModule, key: StructuralKey) ?FnId {
+        if (self.wave_parent) |parent| if (parent.structural_fns.get(key)) |id| return id | published;
+        return self.structural_fns.get(key);
+    }
 
     pub fn prepareClosure(self: *LoweredModule, gpa: Allocator) !void {
         const parent = self.wave_parent orelse return;
@@ -308,7 +315,6 @@ pub const LoweredModule = struct {
         self.fn_by_item.deinit(gpa);
         self.fn_abis.deinit(gpa);
         self.fn_specs.deinit(gpa);
-        self.into_iter_items.deinit(gpa);
         self.mono_map.deinit(gpa);
         self.structural_fns.deinit(gpa);
         self.closure_fn_map.deinit(gpa);

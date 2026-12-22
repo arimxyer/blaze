@@ -33,6 +33,9 @@ pub const externalInput = @import("discovery.zig").externalInput;
 pub const readSource = @import("discovery.zig").readSource;
 pub const readStamped = @import("discovery.zig").readStamped;
 const CargoGraph = @import("graph.zig").CargoGraph;
+pub const Resident = @import("resident.zig").Resident;
+pub const Transforms = @import("transforms.zig").Transforms;
+pub const ImportCache = @import("macro_imports.zig").Cache;
 const read = @import("packages.zig").read;
 const register = @import("packages.zig").register;
 const canonical = @import("packages.zig").canonical;
@@ -84,6 +87,17 @@ pub const SourceFileRow = struct {
     content_id: cas.ContentId,
     owns_src: bool,
     batch_owned: bool = false,
+
+    /// Directory reachability adds a root bit after discovery. All other
+    /// parsed columns remain immutable across watch loads.
+    pub fn borrowForDiscovery(self: *const SourceFileRow, alloc: Allocator, path: SymId, owner: CrateId) !SourceFileRow {
+        var row = self.*;
+        row.path = path;
+        row.crate_id = owner;
+        row.owns_src = false;
+        row.ast.cfg_disabled_nodes = try self.ast.cfg_disabled_nodes.clone(alloc);
+        return row;
+    }
 };
 
 pub const DepSpec = struct {
@@ -162,6 +176,13 @@ pub const LoadOptions = struct {
         const config = depPackKey(&.{ .name = name, .version = self.target }, mode, cfg, self.include_tests);
         return registry.identity(config, root);
     }
+    observations: ?*macro.Observations = null,
+    dependency_plan: ?[]const u8 = null,
+    resident: ?*Resident = null,
+    transforms: ?*Transforms = null,
+    import_cache: ?*ImportCache = null,
+    /// Present only for an inventory-verified dependency plan.
+    resident_key: ?[32]u8 = null,
     using_capabilities: ?*?UsingCapabilities = null,
     heap_policy: enum { registry_only, all, disabled } = .registry_only,
     target: []const u8 = "aarch64-apple-darwin",
@@ -191,6 +212,18 @@ pub fn lexMode(opts: LoadOptions) LexBatch.Mode {
 }
 
 pub const Workspace = struct {
+    observations: ?*macro.Observations = null,
+    member_hits: usize = 0,
+    dependency_hits: usize = 0,
+    resident_hits: usize = 0,
+    /// Only set during ordered discovery after a verified dependency plan.
+    late_dependencies: ?*Resident.Generation = null,
+    import_hits: usize = 0,
+    macro_hits: usize = 0,
+    transform_hits: usize = 0,
+    dependency_snapshot: ?[]const u8 = null,
+    /// Directory members precede disk dependencies, including relative --dep paths.
+    indexed_crates: usize = 0,
     /// Directory members before macro expansion, or resolved files for single-root loads.
     lex_telemetry: ?LexBatch.Telemetry = null,
 
@@ -204,11 +237,14 @@ pub const Workspace = struct {
     dep_pack_misses: usize = 0,
     dep_heaps: std.ArrayListUnmanaged(registry.Heap) = .empty,
     dep_packs: std.AutoHashMapUnmanaged(CrateId, registry.Pack) = .empty,
+    /// A session owns the heap suffix and the entire pack table together.
+    borrowed_heap_start: ?usize = null,
     interner: cas.StringInterner,
     crates: std.MultiArrayList(CrateRow) = .{},
     files: std.MultiArrayList(SourceFileRow) = .{},
     crate_dep_edges: std.ArrayListUnmanaged(CrateDepEdge) = .empty,
     crate_dag_order: std.ArrayListUnmanaged(CrateId) = .empty,
+    native_links: std.ArrayListUnmanaged(SymId) = .empty,
     /// Maps `(@as(u64, parent_file_id) << 32) | mod_node_index` -> child `FileId` for out-of-line `mod foo;`.
     mod_files: std.AutoHashMapUnmanaged(u64, FileId) = .empty,
     /// Deduplicated transitive sysroot flags: [0] = core, [1] = alloc, [2] = std.
@@ -267,6 +303,10 @@ pub const Workspace = struct {
     }
 
     pub fn deinit(self: *Workspace, gpa: Allocator) void {
+        if (self.borrowed_heap_start) |start| {
+            self.dep_heaps.shrinkRetainingCapacity(start);
+            self.dep_packs = .empty;
+        }
         for (self.dep_heaps.items) |*heap| heap.deinit();
         self.dep_heaps.deinit(gpa);
         var packs = self.dep_packs.valueIterator();
@@ -291,6 +331,7 @@ pub const Workspace = struct {
         self.crates.deinit(gpa);
         self.crate_dep_edges.deinit(gpa);
         self.crate_dag_order.deinit(gpa);
+        self.native_links.deinit(gpa);
         self.mod_files.deinit(gpa);
         self.interner.deinit(gpa);
     }
@@ -451,13 +492,14 @@ pub const Workspace = struct {
     fn loadSourcePath(gpa: Allocator, io: std.Io, path: []const u8, opts: LoadOptions) !Workspace {
         var ws = try initEmpty(gpa, opts.include_tests);
         ws.compute_content_hashes = opts.compute_content_hashes;
+        ws.observations = opts.observations;
         errdefer ws.deinit(gpa);
 
         const base = std.fs.path.basename(path);
         const stem = sourceStem(base);
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        var graph = CargoGraph{ .tmp = arena.allocator(), .io = io };
+        var graph = CargoGraph{ .tmp = arena.allocator(), .io = io, .observations = opts.observations };
         var base_dir = try canonical(&graph, std.fs.path.dirname(path) orelse ".");
         var m = try read(&graph, base_dir);
         var ancestor = base_dir;

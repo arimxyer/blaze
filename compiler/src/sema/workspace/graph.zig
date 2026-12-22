@@ -30,6 +30,10 @@ const commitExpanded = @import("expansion.zig").commitExpanded;
 const ModuleSource = @import("expansion.zig").ModuleSource;
 const ParsedFileSlot = @import("expansion.zig").ParsedFileSlot;
 const appendMacroExports = @import("cache.zig").appendMacroExports;
+const macro_imports = @import("macro_imports.zig");
+const cas = @import("../../cas.zig");
+const plans = @import("dependency_plan.zig");
+const loader = @import("../parallel_loader.zig");
 
 pub const CargoGraph = struct {
     batch_paths: []FileId = &.{},
@@ -42,11 +46,13 @@ pub const CargoGraph = struct {
     registry_dirs: std.ArrayListUnmanaged([]const u8) = .empty,
     tmp: Allocator,
     io: std.Io,
+    observations: ?*macro.Observations = null,
     packages: std.ArrayListUnmanaged(Package) = .empty,
     dirs: std.StringHashMapUnmanaged(CrateId) = .empty,
     manifests: std.StringHashMapUnmanaged(?manifest.Manifest) = .empty,
-    fn configureTarget(cfg: *macro.CfgEnv, opts: LoadOptions) void {
-        cfg.is_test = opts.include_tests;
+    plan: ?plans.Plan = null,
+    fn configureTarget(cfg: *macro.CfgEnv, opts: LoadOptions, dependency: bool) void {
+        cfg.is_test = opts.include_tests and !dependency;
         var parts = std.mem.splitScalar(u8, opts.target, '-');
         cfg.target_arch = parts.next().?;
         const wasm = std.mem.eql(u8, cfg.target_arch, "wasm32");
@@ -82,7 +88,7 @@ pub const CargoGraph = struct {
 
     pub fn configureBuild(self: *CargoGraph, pkg: *Package, opts: LoadOptions, dependency: bool) !void {
         const cfg = &pkg.cfg;
-        configureTarget(cfg, opts);
+        configureTarget(cfg, opts, dependency);
         const info = pkg.m.package;
         if (dependency) {
             if (info.buildScriptCfgs(opts.target, opts.patch_policy)) |flags| {
@@ -122,6 +128,10 @@ pub const CargoGraph = struct {
 
     pub fn prepareRoot(self: *CargoGraph, opts: LoadOptions) !void {
         if (self.packages.items.len != 0 and self.packages.items[0].dir.len != 0) {
+            if (opts.dependency_plan) |bytes| {
+                self.plan = try plans.Plan.open(self, bytes, opts);
+                if (self.plan != null) return;
+            }
             const start = self.root_dir orelse self.packages.items[0].dir;
             const origin = try discoverSources(self, start);
             if (opts.resolve_cargo_lock) try readLock(self, origin);
@@ -130,7 +140,7 @@ pub const CargoGraph = struct {
         }
     }
 
-    pub fn resolve(self: *CargoGraph, ws: *Workspace, gpa: Allocator, opts: LoadOptions, root_source: ?DiskSource) !void {
+    fn discover(self: *CargoGraph, ws: *Workspace, gpa: Allocator, opts: LoadOptions, root_source: ?DiskSource) ![]loader.CrateLoadSpec {
         const paths = opts.cargoPaths();
         if (root_source) |source| self.packages.items[0].source = source;
         var overrides: std.AutoHashMapUnmanaged(SymId, CrateId) = .empty;
@@ -155,7 +165,7 @@ pub const CargoGraph = struct {
                 // Only retain manifest slices across package appends.
                 const groups = blk: {
                     const pkg = &self.packages.items[i];
-                    configureTarget(&pkg.cfg, opts);
+                    configureTarget(&pkg.cfg, opts, i != 0 and i >= ws.crates.len);
                     pkg.edge_start = if (i == 0) 0 else @intCast(ws.crate_dep_edges.items.len);
                     break :blk [_][]const manifest.Dependency{
                         pkg.m.dependencies.items,
@@ -224,7 +234,6 @@ pub const CargoGraph = struct {
             }
         }
         // Package indices reserve crate IDs even before any disk source is loaded.
-        const loader = @import("../parallel_loader.zig");
         const first_unloaded = ws.crates.len;
         const specs = try self.tmp.alloc(loader.CrateLoadSpec, self.packages.items.len - first_unloaded);
         for (self.packages.items[first_unloaded..], specs, first_unloaded..) |*pkg, *spec, idx| {
@@ -233,18 +242,38 @@ pub const CargoGraph = struct {
                 const root = if (pkg.m.lib_path) |path|
                     try std.fs.path.join(self.tmp, &.{ pkg.dir, path })
                 else
-                    (try implicitSource(self.tmp, self.io, pkg.dir, "src/lib")) orelse return error.FileNotFound;
+                    (try @import("discovery.zig").observedSource(self.tmp, self.io, pkg.dir, "src/lib", self.observations)) orelse return error.FileNotFound;
                 const name = pkg.m.lib_name orelse if (pkg.locked != null) pkg.m.package.name else pkg.alias;
                 break :blk DiskSource{ .name = try normalizeCrateName(self.tmp, name), .path = root };
             };
             spec.* = .{ .crate_id = @intCast(idx), .name = source.name, .root_path = source.path, .cfg = pkg.cfg, .locked = pkg.locked };
         }
-        if (specs.len != 0) try loader.loadCratesParallel(gpa, self.io, ws, opts, specs);
+        return specs;
+    }
+
+    pub fn resolve(self: *CargoGraph, ws: *Workspace, gpa: Allocator, opts: LoadOptions, root_source: ?DiskSource) !void {
+        const root_cfg = if (self.packages.items.len == 0) macro.CfgEnv{} else self.packages.items[0].cfg;
+        const first_symbol = ws.interner.count();
+        const specs = if (self.plan) |*plan| try plan.restore(self, ws, gpa) else try self.discover(ws, gpa, opts, root_source);
+        const symbol_end = ws.interner.count();
+        const members = ws.files.len;
+        if (self.plan != null and opts.resident != null and opts.resident_key != null) {
+            try opts.resident.?.load(std.heap.smp_allocator, gpa, self.io, ws, opts, specs);
+            ws.late_dependencies = &opts.resident.?.entry.?;
+        } else {
+            // A rejected plan must not promote a previous, uncommitted load.
+            if (opts.resident) |resident| resident.deinit(std.heap.smp_allocator);
+            if (specs.len != 0) try loader.loadCratesParallel(gpa, self.io, ws, opts, specs);
+        }
+        defer ws.late_dependencies = null;
         for (self.packages.items, 0..) |pkg, idx| {
             const i: CrateId = @intCast(idx);
             const end = if (idx + 1 < self.packages.items.len) self.packages.items[idx + 1].edge_start else ws.crate_dep_edges.items.len;
             ws.crates.items(.dep_start)[i] = pkg.edge_start;
             ws.crates.items(.dep_len)[i] = @intCast(end - pkg.edge_start);
+            if (opts.include_tests) {
+                if (pkg.m.package.links) |name| try ws.native_links.append(gpa, try ws.interner.intern(gpa, name));
+            }
         }
         try ws.crate_dag_order.ensureTotalCapacity(gpa, ws.crates.len);
         const counts = try self.tmp.alloc(usize, ws.crates.len);
@@ -267,10 +296,29 @@ pub const CargoGraph = struct {
         }
         if (n != ws.crates.len) return error.CrateDependencyCycle;
         const initial_len = ws.files.len;
-        var first: usize = 0;
+        if (opts.import_cache) |cache| try cache.prepare(members);
+        // Keep unmodified dependencies visible to member macros until the
+        // entire initial import wave is bound, just like a cold traversal.
+        if (self.plan) |*plan| {
+            try self.expandImports(ws, gpa, 0, members, opts.jobs, null, opts.import_cache);
+            for (plan.header.expanded) |i| {
+                if (i < members or i >= initial_len) return error.Corrupt;
+                const cfg = self.packages.items[ws.files.items(.crate_id)[i]].cfg;
+                const row = try plan.overlay.row(ws, i, cfg);
+                try self.publishImport(ws, gpa, i, row, opts.jobs);
+                ws.import_hits += 1;
+            }
+            try plan.overlay.finish();
+        } else {
+            const save = self.canCapture(ws, opts, specs.len);
+            var expanded: std.ArrayList(u32) = .empty;
+            try self.expandImports(ws, gpa, 0, initial_len, opts.jobs, if (save) &expanded else null, opts.import_cache);
+            if (save) try plans.capture(self, ws, root_cfg, specs, first_symbol, symbol_end, expanded.items);
+        }
+        var first = initial_len;
         while (first < ws.files.len) {
             const end = ws.files.len;
-            try self.expandImports(ws, gpa, first, opts.jobs);
+            try self.expandImports(ws, gpa, first, end, opts.jobs, null, null);
             first = end;
         }
         // Preserve IDs until the append-only import frontier is exhausted.
@@ -323,63 +371,68 @@ pub const CargoGraph = struct {
         std.mem.swap(@TypeOf(ws.mod_files), &ws.mod_files, &links);
     }
 
-    fn expandImports(self: *CargoGraph, ws: *Workspace, gpa: Allocator, first: usize, jobs: u32) !void {
+    fn canCapture(self: *CargoGraph, ws: *const Workspace, opts: LoadOptions, deps: usize) bool {
+        if (self.observations == null or ws.indexed_crates == 0 or deps == 0 or !opts.heapsEnabled() or
+            opts.build_scripts != null or self.vendor_index != null) return false;
+        // An external crate importing a member's macros can depend on its source.
+        for (ws.crate_dep_edges.items) |edge| if (edge.from >= ws.indexed_crates and edge.to < ws.indexed_crates) return false;
+        return true;
+    }
+
+    fn expandImports(self: *CargoGraph, ws: *Workspace, gpa: Allocator, first: usize, limit: usize, jobs: u32, expanded: ?*std.ArrayList(u32), cache: ?*macro_imports.Cache) !void {
         if (ws.crate_dep_edges.items.len == 0) return;
-        // Keep engine addresses stable as the temporary arena-backed maps grow.
-        const Target = struct {
-            source: std.ArrayListUnmanaged(u8) = .empty,
-            engine: macro.MacroEngine,
-        };
+        // Keep engine addresses stable until all workers have joined.
         var targets: std.AutoHashMapUnmanaged(CrateId, *Target) = .empty;
         defer {
             var cleanup = targets.valueIterator();
             while (cleanup.next()) |ptr| ptr.*.engine.deinit();
         }
-        var imports: std.AutoHashMapUnmanaged(CrateId, std.ArrayListUnmanaged(macro.MacroImport)) = .empty;
-        var files: std.ArrayListUnmanaged(usize) = .empty;
-        for (ws.files.items(.crate_id)[first..], first..) |from, i| {
+        var imports: std.AutoHashMapUnmanaged(CrateId, ImportSet) = .empty;
+        const index = try macro_imports.Index.init(ws, self.tmp);
+        var calls: std.ArrayList(macro_imports.Call) = .empty;
+        var files: std.ArrayList(ImportTasks.File) = .empty;
+        for (ws.files.items(.crate_id)[first..limit], first..) |from, i| {
             const count = ws.crates.items(.dep_len)[from];
             if (count == 0) continue;
             const start = ws.crates.items(.dep_start)[from];
             const edges = ws.crate_dep_edges.items[start..][0..count];
-            const lexed = &ws.files.items(.lexed)[i];
-            const tags = lexed.tokens.items(.tag);
-            const src = ws.files.items(.src)[i];
+            calls.clearRetainingCapacity();
+            try index.collect(@intCast(i), &calls);
             var needed = false;
-            var pos: usize = 3;
-            while (std.mem.findScalarPos(u8, std.mem.sliceAsBytes(tags), pos, @backingInt(lexer.TokenTag.bang))) |j| {
-                pos = j + 1;
-                if (pos >= tags.len or tags[j - 2] != .colon_colon or
-                    !tags[j - 3].isIdentLike() or !tags[j - 1].isIdentLike() or !macro.isOpenDelim(tags[j + 1])) continue;
-                // Accept ::alias::name! but exclude suffixes of longer paths.
-                if (j >= 5 and tags[j - 4] == .colon_colon) {
-                    const prev = tags[j - 5];
-                    if (prev.isIdentLike() or prev == .kw_crate or prev == .kw_self or prev == .kw_super or prev == .colon_colon) continue;
-                }
-                const alias = lexed.slice(src, j - 3);
+            var bindings: std.ArrayList(macro_imports.Call) = .empty;
+            for (calls.items) |call| {
+                const alias = call.alias;
                 for (edges) |edge| {
                     if (!std.mem.eql(u8, ws.interner.get(edge.alias), alias)) continue;
                     const package_name = self.packages.items[edge.to].m.package.name;
-                    if (macro.MacroImport.preserveCall(package_name, lexed.slice(src, j - 1))) continue;
+                    if (macro.MacroImport.preserveCall(package_name, call.name)) continue;
+                    if (call.local != null) try bindings.append(self.tmp, call);
                     needed = true;
                     const target = targets.get(edge.to) orelse blk: {
                         const fresh = try self.tmp.create(Target);
-                        fresh.* = .{ .engine = macro.MacroEngine.init(gpa) };
+                        fresh.* = .{ .id = edge.to, .engine = macro.MacroEngine.init(gpa) };
                         try targets.put(self.tmp, edge.to, fresh);
                         break :blk fresh;
                     };
                     const entry = try imports.getOrPut(self.tmp, from);
-                    if (!entry.found_existing) entry.value_ptr.* = .empty;
-                    for (entry.value_ptr.items) |dep| {
+                    if (!entry.found_existing) entry.value_ptr.* = .{};
+                    const set = entry.value_ptr;
+                    for (set.deps.items) |dep| {
                         if (dep.engine == &target.engine and std.mem.eql(u8, dep.alias, alias)) break;
-                    } else try entry.value_ptr.append(self.tmp, .{
-                        .alias = try self.tmp.dupe(u8, ws.interner.get(edge.alias)),
-                        .package_name = package_name,
-                        .engine = &target.engine,
-                    });
+                    } else {
+                        try set.deps.append(self.tmp, .{
+                            .alias = try self.tmp.dupe(u8, ws.interner.get(edge.alias)),
+                            .package_name = package_name,
+                            .engine = &target.engine,
+                        });
+                        if (cache != null and from < ws.indexed_crates)
+                            try set.targets.append(self.tmp, target)
+                        else
+                            target.needed = true;
+                    }
                 }
             }
-            if (needed) try files.append(self.tmp, i);
+            if (needed) try files.append(self.tmp, .{ .id = i, .bindings = bindings.items });
         }
         if (files.items.len == 0) return;
 
@@ -387,15 +440,29 @@ pub const CargoGraph = struct {
         for (ws.files.items(.crate_id), 0..) |id, i| {
             const target = targets.get(id) orelse continue;
             if (!ws.dep_packs.contains(id))
-                try appendMacroExports(self.tmp, &target.source, ws.files.get(i), ws.include_tests);
+                try appendMacroExports(self.tmp, &target.source, ws.files.get(i), self.packages.items[id].cfg.is_test);
         }
-        var iter = targets.iterator();
-        while (iter.next()) |entry| {
-            const target = entry.value_ptr.*;
-            const src = if (ws.dep_packs.getPtr(entry.key_ptr.*)) |pack|
-                pack.macros
-            else
-                target.source.items;
+        if (cache) |memo| {
+            for (files.items) |*file| {
+                const row = ws.files.get(file.id);
+                if (row.crate_id >= ws.indexed_crates) continue;
+                const set = imports.getPtr(row.crate_id).?;
+                const scope = set.identity(ws, self.packages.items[row.crate_id].cfg);
+                const key = macro_imports.Cache.fileKey(scope, row, ws.interner.get(row.path), file.bindings);
+                const entry = &memo.entries.items[file.id];
+                file.memo = .{ .entry = entry, .key = key };
+                if (entry.matches(key)) {
+                    ws.macro_hits += 1;
+                } else {
+                    for (set.targets.items) |target| target.needed = true;
+                }
+            }
+        }
+        var iter = targets.valueIterator();
+        while (iter.next()) |ptr| {
+            const target = ptr.*;
+            if (!target.needed) continue;
+            const src = target.exports(ws);
             if (src.len != 0) _ = try target.engine.registerFromSource(src);
         }
         // Workers only read the frozen engines and source tables. Module
@@ -403,7 +470,6 @@ pub const CargoGraph = struct {
         const slots = try self.tmp.alloc(ParsedFileSlot, files.items.len);
         @memset(slots, .{});
         var tasks = ImportTasks{ .graph = self, .ws = ws, .imports = imports, .files = files.items, .slots = slots };
-        const loader = @import("../parallel_loader.zig");
         if (files.items.len == 1) {
             try loader.ensureShards(gpa, ws, 1);
             slots[0].row = try tasks.expand(0, ws.shards[0].allocator());
@@ -413,27 +479,78 @@ pub const CargoGraph = struct {
             try loader.ensureShards(gpa, ws, lease.pool.threadCount());
             lease.pool.parallelFor(files.items.len, &tasks, ImportTasks.work);
         }
-        for (files.items, slots) |i, slot| {
+        for (files.items, slots) |file, slot| {
+            const i = file.id;
             if (slot.failure) |err| return err;
             const row = slot.row orelse continue;
-            const cfg = self.packages.items[row.crate_id].cfg;
-            try commitExpanded(ws, gpa, self.tmp, i, row);
-            if (self.memory_root and row.crate_id == 0) continue;
-            const source: ModuleSource = if (row.path.index() < self.batch_paths.len and self.batch_paths[row.path.index()] == i)
-                .{ .batch = .{ .paths = self.batch_paths, .io = self.io, .jobs = jobs } }
-            else
-                .{ .disk = self.io };
-            try source.discover(ws, gpa, self.tmp, @intCast(i), ws.crates.items(.root_file)[row.crate_id] == i, 0, cfg);
+            try self.publishImport(ws, gpa, i, row, jobs);
+            if (expanded) |ids| if (row.crate_id >= ws.indexed_crates) {
+                try ids.append(self.tmp, @intCast(i));
+            };
         }
+    }
+
+    fn publishImport(self: *CargoGraph, ws: *Workspace, gpa: Allocator, i: usize, row: SourceFileRow, jobs: u32) !void {
+        const cfg = self.packages.items[row.crate_id].cfg;
+        try commitExpanded(ws, gpa, self.tmp, i, row);
+        if (self.memory_root and row.crate_id == 0) return;
+        const source: ModuleSource = if (row.path.index() < self.batch_paths.len and self.batch_paths[row.path.index()] == i)
+            .{ .batch = .{ .paths = self.batch_paths, .io = self.io, .jobs = jobs } }
+        else
+            .{ .disk = self.io };
+        try source.discover(ws, gpa, self.tmp, @intCast(i), ws.crates.items(.root_file)[row.crate_id] == i, 0, cfg);
+    }
+};
+
+const Target = struct {
+    id: CrateId,
+    engine: macro.MacroEngine,
+    source: std.ArrayListUnmanaged(u8) = .empty,
+    digest: ?cas.ContentId = null,
+    needed: bool = false,
+
+    fn exports(self: *const Target, ws: *const Workspace) []const u8 {
+        return if (ws.dep_packs.getPtr(self.id)) |pack| pack.macros else self.source.items;
+    }
+};
+
+const ImportSet = struct {
+    deps: std.ArrayList(macro.MacroImport) = .empty,
+    targets: std.ArrayList(*Target) = .empty,
+    key: ?cas.ContentId = null,
+
+    // Expansion can recursively invoke any import in this crate. Include
+    // defining crate identity too: two distinct glob providers can conflict
+    // even when they export byte-identical definitions.
+    fn identity(self: *ImportSet, ws: *const Workspace, cfg: macro.CfgEnv) cas.ContentId {
+        if (self.key) |key| return key;
+        var h = std.crypto.hash.Blake3.init(.{});
+        h.update(&@import("cache.zig").depPackKey(&.{ .name = "", .version = "" }, "imports", cfg, ws.include_tests));
+        for (self.deps.items, self.targets.items) |dep, target| {
+            h.update(&std.mem.toBytes(target.id));
+            h.update(&cas.hashRaw(dep.alias));
+            h.update(&cas.hashRaw(dep.package_name));
+            if (target.digest == null) target.digest = cas.hashRaw(target.exports(ws));
+            h.update(&target.digest.?);
+        }
+        var key: cas.ContentId = undefined;
+        h.final(&key);
+        self.key = key;
+        return key;
     }
 };
 
 const ImportTasks = struct {
     graph: *const CargoGraph,
     ws: *Workspace,
-    imports: std.AutoHashMapUnmanaged(CrateId, std.ArrayListUnmanaged(macro.MacroImport)),
-    files: []const usize,
+    imports: std.AutoHashMapUnmanaged(CrateId, ImportSet),
+    files: []const File,
     slots: []ParsedFileSlot,
+    const File = struct {
+        id: usize,
+        bindings: []const macro_imports.Call,
+        memo: ?struct { entry: *macro_imports.Cache.Entry, key: cas.ContentId } = null,
+    };
 
     fn work(self: *ImportTasks, job: usize, w: *pool_api.WorkerCtx) void {
         self.slots[job].row = self.expand(job, self.ws.shards[w.worker_id].allocator()) catch |err| {
@@ -443,13 +560,43 @@ const ImportTasks = struct {
     }
 
     fn expand(self: *ImportTasks, job: usize, alloc: Allocator) !?SourceFileRow {
-        const row = self.ws.files.get(self.files[job]);
-        const deps = self.imports.get(row.crate_id).?.items;
+        const file = self.files[job];
+        const row = self.ws.files.get(file.id);
+        if (file.memo) |memo| if (memo.entry.matches(memo.key)) return memo.entry.borrow(alloc, row);
+        const deps = self.imports.getPtr(row.crate_id).?.deps.items;
+        const cfg = self.graph.packages.items[row.crate_id].cfg;
+        const src = try self.substitute(alloc, file, row, deps, cfg);
+        if (file.memo) |memo| {
+            try memo.entry.replace(memo.key, row, src, cfg);
+            return memo.entry.borrow(alloc, row);
+        }
+        return try parseExpanded(alloc, row, src orelse return null, cfg, self.ws.compute_content_hashes);
+    }
+
+    fn substitute(self: *ImportTasks, alloc: Allocator, file: File, row: SourceFileRow, deps: []const macro.MacroImport, cfg: macro.CfgEnv) !?[]u8 {
         for (deps) |dep| {
             if (dep.engine.defs.items.len != 0) break;
         } else return null;
-        const cfg = self.graph.packages.items[row.crate_id].cfg;
-        const src = try macro.MacroEngine.expandLexed(alloc, row.src, &row.lexed.tokens, &cfg, .{ .imports = deps, .file_path = self.ws.interner.get(row.path) }) orelse return null;
-        return try parseExpanded(alloc, row, src, cfg, self.ws.compute_content_hashes);
+        var bound: macro.MacroImport.Calls = .empty;
+        defer bound.deinit(std.heap.smp_allocator);
+        for (file.bindings) |call| {
+            for (deps) |dep| {
+                if (!std.mem.eql(u8, dep.alias, call.alias)) continue;
+                const idx = dep.engine.findDefIndex(call.name) orelse continue;
+                const entry = try bound.getOrPut(std.heap.smp_allocator, call.local.?.ptr);
+                const def = &dep.engine.defs.items[idx];
+                if (!entry.found_existing or (entry.value_ptr.glob and !call.glob)) {
+                    entry.value_ptr.* = .{ .def = def, .qualifier = dep.alias, .glob = call.glob };
+                } else if (entry.value_ptr.glob == call.glob and entry.value_ptr.def != def) {
+                    // Report ambiguity only if this call survives cfg and outer macros.
+                    entry.value_ptr.def = null;
+                }
+            }
+        }
+        return try macro.MacroEngine.expandLexed(alloc, row.src, &row.lexed.tokens, &cfg, .{
+            .imports = deps,
+            .imported_calls = bound,
+            .file_path = self.ws.interner.get(row.path),
+        });
     }
 };

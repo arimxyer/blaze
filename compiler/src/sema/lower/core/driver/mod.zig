@@ -32,6 +32,7 @@ const Slot = @import("wave.zig").Slot;
 const BodyJob = @import("wave.zig").BodyJob;
 const Wave = @import("wave.zig").Wave;
 const publish = @import("publish.zig").publish;
+const reuse = @import("reuse.zig");
 
 /// Demand-driven lowering from root (`main()` or root-crate non-generic fns when library/SFI).
 pub fn lowerWorkspace(
@@ -140,6 +141,22 @@ fn lowerConfigured(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve
     };
 }
 
+/// The resolver owns the original rows. All synthetic rows and extended
+/// indexes live together, independently of the selected tests and SSA module.
+pub const MethodIndex = struct {
+    res: resolve.ResolveResult,
+    array_methods_start: usize,
+
+    pub fn init(gpa: Allocator, storage: Allocator, ws: *workspace.Workspace, original: *const resolve.ResolveResult) !MethodIndex {
+        var local = original.*;
+        try registerBlockMethods(gpa, storage, ws, &local);
+        try @import("../../traits/selection.zig").registerRelaxedDefaults(storage, ws, &local);
+        const start = local.items.len;
+        try lower_traits.registerArrays(gpa, ws, &local, .{ .allocator = storage, .owned = start != original.items.len });
+        return .{ .res = local, .array_methods_start = start };
+    }
+};
+
 // Block declarations already have nominal IDs. Index their methods
 // before workers start, keeping the resolver's shared tables immutable.
 fn registerBlockMethods(gpa: Allocator, scratch: Allocator, ws: *workspace.Workspace, res: *resolve.ResolveResult) !void {
@@ -227,6 +244,15 @@ fn registerBlockMethods(gpa: Allocator, scratch: Allocator, ws: *workspace.Works
     }
 }
 
+fn freeWorkers(gpa: Allocator, workers: []Worker) void {
+    for (workers) |*w| {
+        w.slab.deinit();
+        w.columns.deinit();
+        w.memory.deinit();
+    }
+    gpa.free(workers);
+}
+
 fn lowerWorkspaceImpl(
     gpa: Allocator,
     ws: *workspace.Workspace,
@@ -244,41 +270,36 @@ fn lowerWorkspaceImpl(
     errdefer out.deinit(gpa);
     errdefer reported.* = out.reported_single;
 
-    var local = original.*;
+    const session = if (opts.function_cache) |cache| cache.session else null;
+    const prepared = if (session) |s| try s.methodIndex(ws, original) else null;
     var storage = std.heap.ArenaAllocator.init(gpa);
     defer storage.deinit();
-    try registerBlockMethods(gpa, storage.allocator(), ws, &local);
-    try @import("../../traits/selection.zig").registerRelaxedDefaults(storage.allocator(), ws, &local);
-    out.array_methods_start = local.items.len;
-    try lower_traits.registerArrays(gpa, ws, &local);
-    defer if (local.items.len != out.array_methods_start) local.items.deinit(gpa);
-    const res = &local;
+    var temporary: MethodIndex = undefined;
+    const methods = prepared orelse blk: {
+        temporary = try MethodIndex.init(gpa, storage.allocator(), ws, original);
+        break :blk &temporary;
+    };
+    out.array_methods_start = methods.array_methods_start;
+    const res = &methods.res;
     const kinds = res.items.items(.kind);
     const names = res.items.items(.name);
     const file_ids = res.items.items(.file_id);
     const ast_nodes = res.items.items(.ast_node);
-    // Preserve distinct impls for T, &T and &mut T under the same nominal owner.
-    if (ws.interner.lookup("into_iter")) |method| {
-        for (names, 0..) |name, i| {
-            if (name == method and kinds[i] == .method_def)
-                try out.into_iter_items.put(gpa, .{ .file = file_ids[i], .node = ast_nodes[i] }, @intCast(i));
-        }
-    }
-
     // 1. Discover `main` in root crate (crate 0), preferring crate 0 root file.
     var main_item: ?ItemId = null;
     const main_name = ws.interner.lookup("main");
-    for (res.topo_order.items) |item_id| {
+    if (!opts.test_mode) for (res.topo_order.items) |item_id| {
         if (names[item_id] != main_name or kinds[item_id] != .fn_def) continue;
         const fi = file_ids[item_id];
         const ast = &ws.files.items(.ast)[fi];
         if (ast.fnInfo(ast_nodes[item_id]).body == parser.null_node) continue;
         const is_root = ws.crates.len > 0 and ws.crates.items(.root_file)[0] == fi;
         if (main_item == null or is_root) main_item = item_id;
-    }
+    };
 
     if (opts.test_mode) {
-        for (res.test_items.items) |entry| {
+        // The caller filters its own list on every invocation.
+        for (original.test_items.items) |entry| {
             if (entry.ignored) continue;
             // Directory members have workspace-relative roots. Cargo loads external
             // dependency roots by absolute path. Their functions remain reachable
@@ -340,7 +361,8 @@ fn lowerWorkspaceImpl(
     if (out.work_queue.items.len == 0) return error.NoFunctionsToLower;
 
     // 2. Drain demand-driven work queue (FIFO) until transitive closure of reachable items is lowered!
-    if (kinds.len >= 1024) {
+    // A filtered test may reach only a few functions in a large workspace.
+    if (!opts.test_mode and kinds.len >= 1024) {
         const capacity: u32 = @intCast(@min(kinds.len / 4, 8192));
         try out.module.functions.ensureTotalCapacity(gpa, capacity);
         try out.fn_abis.ensureTotalCapacity(gpa, capacity);
@@ -356,14 +378,8 @@ fn lowerWorkspaceImpl(
     // until the pool joins. Workers own every append and memoization write.
     // Only the owner assigns durable IDs, walking the original FIFO order.
     var workers: []Worker = &.{};
-    defer {
-        for (workers) |*w| {
-            w.slab.deinit();
-            w.structs.rows.deinit(gpa);
-            w.memory.deinit();
-        }
-        gpa.free(workers);
-    }
+    defer freeWorkers(gpa, workers);
+    const memo = if (deps == null) reuse.active(opts, ws) else null;
     const parallel = opts.jobs != 1 and opts.collect_errors <= 1 and (gpa.vtable == std.heap.smp_allocator.vtable or
         (@import("builtin").link_libc and gpa.vtable == std.heap.c_allocator.vtable));
     var batch: std.ArrayList(Slot) = .empty;
@@ -378,42 +394,72 @@ fn lowerWorkspaceImpl(
             if (next == out.work_queue.items.len) break;
         }
         const pending = out.work_queue.items.len - next;
-        if (!parallel or pending < 16 or out.module.rodata.items.len >= LoweredModule.published or out.fn_specs.items.len >= LoweredModule.published or tctx.types.len >= LoweredModule.published) {
+        const serial = !parallel or pending < 16;
+        const first = out.work_queue.items[next];
+        if ((serial and (memo == null or reuse.candidate(memo.?, res, tctx, &out, first) == null)) or
+            out.module.rodata.items.len >= LoweredModule.published or out.fn_specs.items.len >= LoweredModule.published or tctx.types.len >= LoweredModule.published)
+        {
             const begin = if (profile) |p| p.now() else 0;
             defer if (profile) |p| {
                 p.serial_count += 1;
                 p.serial_ns += p.now() - begin;
             };
-            try functions.serial(gpa, ws, res, tctx, &out, opts, out.work_queue.items[next], &scratch);
+            if (opts.function_cache) |cache| cache.lowered += 1;
+            try functions.serial(gpa, ws, res, tctx, &out, opts, first, &scratch);
             next += 1;
             continue;
         }
-        if (lease == null) {
-            lease = try pool.acquirePool(std.Io.Threaded.global_single_threaded.io(), opts.jobs);
-            workers = try gpa.alloc(Worker, lease.?.pool.threadCount());
-            for (workers) |*w| {
-                w.slab.init(gpa);
-                w.structs = .{ .allocator = gpa };
-                w.memory = std.heap.ArenaAllocator.init(gpa);
-            }
-        }
         try batch.resize(gpa, pending);
         const slots = batch.items;
-        for (workers) |*w| {
-            w.snapshot = .fresh;
-        }
         const begin = if (profile) |p| p.now() else 0;
         // Only change dispatch order. Slots, diagnostics and durable IDs
         // retain the original discovery order even when workers steal jobs.
-        try jobs.resize(gpa, pending);
-        for (jobs.items, out.work_queue.items[next..], 0..) |*job, id, index| {
-            const spec = &out.fn_specs.items[id];
-            job.* = .{ .index = @intCast(index), .weight = BodyJob.estimate(ws, res, spec) };
-        }
-        std.mem.sortUnstable(BodyJob, jobs.items, {}, BodyJob.heavier);
-        var wave = Wave{ .jobs = jobs.items, .gpa = gpa, .ws = ws, .res = res, .tc = tctx, .out = &out, .opts = opts, .workers = workers, .slots = slots, .start = next, .static_start = @max(16, out.static_end), .type_count = tctx.types.len };
+        jobs.clearRetainingCapacity();
+        try jobs.ensureTotalCapacity(gpa, pending);
+        var wave = Wave{ .jobs = &.{}, .gpa = gpa, .ws = ws, .res = res, .tc = tctx, .out = &out, .opts = opts, .workers = &.{}, .slots = slots, .start = next, .static_start = @max(16, out.static_end), .type_count = tctx.types.len };
         wave.opts.print_error = false;
-        lease.?.pool.parallelForLpt(pending, &wave, Wave.run);
+        var initialized: usize = 0;
+        errdefer for (slots[0..initialized]) |*slot| {
+            if (slot.result) |*func| func.deinit(gpa);
+        };
+        for (slots, out.work_queue.items[next..], 0..) |*slot, id, index| {
+            if (memo) |cache| {
+                slot.* = .{ .id = id };
+                initialized += 1;
+                if (reuse.candidate(cache, res, tctx, &out, id)) |row| {
+                    if (try reuse.load(cache, &wave, slot, row)) continue;
+                } else if (serial) continue;
+            }
+            const spec = &out.fn_specs.items[id];
+            jobs.appendAssumeCapacity(.{ .index = @intCast(index), .weight = BodyJob.estimate(ws, res, spec) });
+        }
+        if (jobs.items.len != 0) {
+            if (!serial and lease == null) lease = try pool.acquirePool(std.Io.Threaded.global_single_threaded.io(), opts.jobs);
+            const count = if (lease) |l| l.pool.threadCount() else 1;
+            if (count > workers.len) {
+                const fresh = try gpa.alloc(Worker, count);
+                freeWorkers(gpa, workers);
+                workers = fresh;
+                for (workers) |*w| {
+                    w.slab.init(gpa);
+                    w.columns = std.heap.ArenaAllocator.init(gpa);
+                    w.tables = .{ .allocator = w.columns.allocator() };
+                    w.memory = std.heap.ArenaAllocator.init(gpa);
+                }
+            }
+            for (workers) |*w| w.snapshot = .fresh;
+            wave.workers = workers;
+            wave.jobs = jobs.items;
+            if (serial) {
+                // Incremental misses need the same isolated discovery log
+                // even with one job. No threads or pool are needed here.
+                for (0..jobs.items.len) |rank| wave.runOnWorker(rank, &workers[0]);
+            } else {
+                std.mem.sortUnstable(BodyJob, jobs.items, {}, BodyJob.heavier);
+                lease.?.pool.parallelForLpt(jobs.items.len, &wave, Wave.run);
+            }
+        }
+        initialized = pending;
         const joined = if (profile) |p| p.now() else 0;
         if (profile) |p| {
             p.parallel_ns += joined - begin;
@@ -422,12 +468,23 @@ fn lowerWorkspaceImpl(
         defer if (profile) |p| {
             p.publish_ns += p.now() - joined;
         };
-        errdefer for (slots) |*slot| {
-            if (slot.result) |*func| func.deinit(gpa);
-        };
+        // Only the owner mutates the function cache, after the workers join.
         for (slots) |*slot| {
             if (slot.failure) |err| return err;
-            if (slot.result != null and try publish(&wave, slot)) continue;
+            if (slot.replay != null) {
+                try reuse.replay(&wave, slot, scratch.arena.allocator());
+                memo.?.lower_hits += 1;
+                continue;
+            }
+            if (opts.function_cache) |cache| cache.lowered += 1;
+            if (slot.result != null) {
+                const row = if (memo) |cache| reuse.candidate(cache, res, tctx, &out, slot.id) else null;
+                const bytes = if (row != null) try reuse.capture(memo.?, &wave, slot) else &.{};
+                if (try publish(&wave, slot)) {
+                    if (row) |r| r.ir = bytes;
+                    continue;
+                }
+            }
             if (slot.result) |*func| {
                 func.deinit(gpa);
                 slot.result = null;
