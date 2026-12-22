@@ -11,6 +11,7 @@ const lexer = @import("../front/lexer.zig");
 const Cfg = @import("../front/macro/mod.zig").CfgEnv;
 const store = @import("item_store.zig");
 const cas = @import("../cas.zig");
+const pool = @import("../fast/work_pool.zig");
 const A = std.mem.Allocator;
 const B = []const u8;
 const Io = std.Io;
@@ -89,9 +90,17 @@ pub const Registry = struct {
     }
 
     pub fn get(self: *const Registry, key: Key) !?Pack {
-        var hit = try self.storage.get(key.artifact()) orelse return null;
+        return try unpack(key.valId(), try self.storage.get(key.artifact()) orelse return null);
+    }
+
+    pub fn openPack(self: *const Registry, key: Id, id: Id) !Pack {
+        return unpack(key, try self.storage.read(id));
+    }
+
+    fn unpack(key: Id, found: cache.Hit) !Pack {
+        var hit = found;
         errdefer hit.deinit();
-        const data = try Pack.inputs(hit.bytes, key.valId());
+        const data = try Pack.inputs(hit.bytes, key);
         return .{ .owner = hit, .tier = @fromBackingInt(data[0]), .macros = data[1..] };
     }
 
@@ -127,45 +136,47 @@ pub const Registry = struct {
     // Keep one BZDH layout. Immutable entries carry the rendered content ID.
     // Mutable entries carry a source fingerprint in the same digest column.
     // Their readers compute the rendered ID separately when requested.
-    pub fn writeSnapshot(self: *const Registry, a: A, key: Id, ws: *const api.Workspace, crate_id: u32, indices: ?[]const u32, inputs: ?[]const Id) !void {
-        const io = self.storage.io;
-        const dir = self.storage.dir;
-        const path = heapPath(key);
+    pub fn writeSnapshot(self: *const Registry, a: A, key: Id, ws: *const api.Workspace, crate_id: u32, indexed: ?Indexed, inputs: ?[]const Id) !void {
         var e = Encoder{ .a = a };
         defer e.buf.deinit(a);
-        try e.buf.resize(a, 72);
-        @memcpy(e.buf.items[0..8], magic);
-        e.buf.items[40..72].* = key;
+        var payload = Payload{ .body = &.{} };
         const crate = ws.crates.get(crate_id);
-        try e.word(crate.file_len);
-        for (0..crate.file_len) |i| {
-            const index = if (indices) |ids| ids[i] else crate.file_start + @as(u32, @intCast(i));
-            try e.file(ws, index, crate.file_start, if (indices == null) crate.file_len else 0, if (inputs) |digests| digests[i] else null);
+        var first: usize = 0;
+        var end: usize = crate.file_len;
+        const previous = if (indexed) |batch| batch.previous else null;
+        if (previous) |old| {
+            // Local directory snapshots have no serialized module edges.
+            // Keep the two unmodified ranges mapped, even if the edit moves
+            // the suffix. Only the changed interval needs an encoder buffer.
+            const ids = indexed.?.ids;
+            const digests = inputs.?;
+            while (first < end and old.matches(first, ws, ids[first], digests[first])) first += 1;
+            if (first == end) return;
+            while (end > first + 1 and old.matches(end - 1, ws, ids[end - 1], digests[end - 1])) end -= 1;
+            const bytes = old.heap.mapping[40..];
+            const begin = if (first == 0) 36 else old.heap.files[first - 1].end;
+            payload.prefix = bytes[0..begin];
+            payload.suffix = bytes[old.heap.files[end - 1].end..];
+            payload.old_size = bytes.len;
+            payload.verified = old.leaves;
+        } else {
+            try e.buf.appendSlice(a, &key);
+            try e.word(crate.file_len);
         }
-        const payload = e.buf.items[40..];
-        const leaves = try a.alloc(Id, blockCount(payload));
-        defer a.free(leaves);
-        for (leaves, 0..) |*leaf, i| leaf.* = blockHash(payload, i);
-        e.buf.items[8..40].* = cas.hashRaw(std.mem.sliceAsBytes(leaves));
-        var tmp = try dir.createFileAtomic(io, &path, .{ .replace = true });
-        defer tmp.deinit(io);
-        try tmp.file.writeStreamingAll(io, e.buf.items);
-        try tmp.file.sync(io);
-        try tmp.replace(io);
+        for (first..end) |i| {
+            const index = if (indexed) |batch| batch.ids[i] else crate.file_start + @as(u32, @intCast(i));
+            try e.file(ws, index, crate.file_start, if (indexed == null) crate.file_len else 0, if (inputs) |digests| digests[i] else null);
+        }
+        payload.body = e.buf.items;
+        _ = try publishHeap(self.storage, a, payload, key, indexed);
     }
 
     pub fn mapPending(self: *const Registry, a: A, key: Id) !Pending {
-        const io = self.storage.io;
-        const dir = self.storage.dir;
-        const path = heapPath(key);
-        const f = try dir.openFile(io, &path, .{});
-        defer f.close(io);
-        const len = try f.length(io);
-        if (len < 72 or len > std.math.maxInt(u32)) return error.Corrupt;
-        const b = try store.mapReadOnly(f, io, len);
-        errdefer store.releaseMapping(b);
-        if (!std.mem.eql(u8, b[0..8], magic) or !cas.idEql(b[40..72].*, key)) return error.Corrupt;
-        return .{ .mapping = b, .leaves = try a.alloc(Id, blockCount(b[40..])) };
+        const pending = try mapHeap(self.storage, a, key);
+        errdefer pending.deinit();
+        errdefer a.free(pending.leaves);
+        if (!cas.idEql(pending.mapping[40..72].*, key)) return error.Corrupt;
+        return pending;
     }
 
     pub fn openHeap(self: *const Registry, a: A, key: Id, id: u32, cfg: Cfg, hash: bool) !Heap {
@@ -184,7 +195,51 @@ pub fn identity(registry_id: Id, root: B) Id {
     return cas.hashDomain(magic, &(registry_id ++ cas.hashRaw(root)));
 }
 const Edge = extern struct { node: u32, child: u32 };
-const File = struct { digest: Id, path: B, row: api.SourceFileRow, edges: []const Edge, traits: TraitSummary };
+const File = struct { digest: Id, path: B, row: api.SourceFileRow, edges: []const Edge, traits: TraitSummary, end: u32 = 0 };
+
+pub const PreviousSnapshot = struct {
+    heap: Heap,
+    leaves: []const Id,
+
+    fn matches(self: PreviousSnapshot, i: usize, ws: *const api.Workspace, id: u32, digest: Id) bool {
+        const file = &self.heap.files[i];
+        return file.row.ast.nodes.bytes == ws.files.items(.ast)[id].nodes.bytes and cas.idEql(file.digest, digest);
+    }
+};
+
+const Indexed = struct {
+    ids: []const u32,
+    previous: ?PreviousSnapshot,
+    workers: ?*pool.WorkPool,
+    write: ?*SnapshotWrite,
+};
+
+// The atomic file borrows its destination name. Keep it in the caller's
+// frame until the sync and rename have both completed.
+pub const SnapshotWrite = struct {
+    path: [69]u8 = undefined,
+    future: ?Io.Future(FinishError!void) = null,
+
+    const FinishError = Io.File.SyncError || Io.File.Atomic.ReplaceError;
+
+    // Directory snapshots are optional when the cache is read-only.
+    pub fn failure(err: anyerror) ?anyerror {
+        return switch (err) {
+            error.AccessDenied, error.ReadOnlyFileSystem, error.PermissionDenied => null,
+            else => err,
+        };
+    }
+
+    pub fn finish(self: *SnapshotWrite, io: Io) !void {
+        if (self.future) |*future| {
+            defer self.future = null;
+            future.await(io) catch |err| {
+                if (failure(err)) |cause| return cause;
+            };
+        }
+    }
+};
+
 pub const Heap = struct {
     mapping: []align(std.heap.page_size_min) const u8,
     files: []File,
@@ -194,6 +249,41 @@ pub const Heap = struct {
     pub fn deinit(self: *Heap) void {
         store.releaseMapping(self.mapping);
         self.* = undefined;
+    }
+};
+
+/// Sparse expansion overlays use the same mapped columns as dependency
+/// heaps. Their owner restores module links after replacing the original row.
+pub fn encodeOverlay(a: A, header: B, ws: *const api.Workspace, ids: []const u32) !B {
+    var e = Encoder{ .a = a };
+    try e.string(header);
+    for (ids) |id| try e.file(ws, id, 0, 0, null);
+    return e.buf.items;
+}
+
+pub const Overlay = struct {
+    decoder: Decoder,
+
+    pub fn init(a: A, data: B) Overlay {
+        return .{ .decoder = .{ .a = a, .rest = data } };
+    }
+
+    pub fn header(self: *Overlay) !B {
+        return self.decoder.string();
+    }
+
+    pub fn row(self: *Overlay, ws: *const api.Workspace, i: u32, cfg: Cfg) !api.SourceFileRow {
+        if (i >= ws.files.len) return error.Corrupt;
+        const path = ws.files.items(.path)[i];
+        const file = try self.decoder.file(ws.files.items(.crate_id)[i], 0, try retain(self.decoder.a, cfg), true);
+        if (!std.mem.eql(u8, ws.interner.get(path), file.path)) return error.Corrupt;
+        var next = file.row;
+        next.path = path;
+        return next;
+    }
+
+    pub fn finish(self: Overlay) !void {
+        if (self.decoder.rest.len != 0) return error.Corrupt;
     }
 };
 const maps = @typeInfo(parser.Ast).@"struct".field_names[5..];
@@ -381,13 +471,159 @@ fn retain(a: A, cfg: Cfg) !Cfg {
 // Hash independent 128 KiB leaves alongside source discovery. A single
 // large crate must not serialize verification on the probe worker.
 pub const block_size = 128 * 1024;
-fn blockCount(payload: B) usize {
-    return (payload.len + block_size - 1) / block_size;
+fn blockCount(size: usize) usize {
+    return (size + block_size - 1) / block_size;
 }
 fn blockHash(payload: B, i: usize) Id {
     const pos = i * block_size;
     return cas.hashRaw(payload[pos..@min(payload.len, pos + block_size)]);
 }
+
+const Payload = struct {
+    prefix: B = &.{},
+    body: B,
+    suffix: B = &.{},
+    old_size: usize = 0,
+    verified: []const Id = &.{},
+
+    fn size(self: Payload) usize {
+        return self.prefix.len + self.body.len + self.suffix.len;
+    }
+
+    fn parts(self: Payload) [3]B {
+        return .{ self.prefix, self.body, self.suffix };
+    }
+
+    fn leaf(self: Payload, i: usize) Id {
+        if (self.verified.len == 0) return blockHash(self.body, i);
+        var skip = i * block_size;
+
+        // An edit can shift every later leaf. Hash across slice boundaries
+        // without assembling another copy of the member on the heap.
+        var hasher = std.crypto.hash.Blake3.init(.{});
+        var left: usize = block_size;
+        for (self.parts()) |part| {
+            if (skip >= part.len) {
+                skip -= part.len;
+                continue;
+            }
+            const n = @min(left, part.len - skip);
+            hasher.update(part[skip..][0..n]);
+            left -= n;
+            if (left == 0) break;
+            skip = 0;
+        }
+        var id: Id = undefined;
+        hasher.final(&id);
+        return id;
+    }
+};
+
+// A single dirty member can use the caller's idle pool. Only standalone
+// heaps can acquire the shared pool here; loader workers must not reenter it.
+const Blocks = struct {
+    payload: Payload,
+    leaves: []Id,
+
+    fn hash(self: Blocks, job: usize, _: *pool.WorkerCtx) void {
+        const i = self.payload.prefix.len / block_size + job;
+        self.leaves[i] = self.payload.leaf(i);
+    }
+
+    fn compute(self: Blocks, standalone: bool, workers: ?*pool.WorkPool) !Id {
+        const p = self.payload;
+        const first = p.prefix.len / block_size;
+        const end = if (p.old_size == p.size()) blockCount(p.prefix.len + p.body.len) else self.leaves.len;
+        if (first != 0) @memcpy(self.leaves[0..first], p.verified[0..first]);
+        if (end < self.leaves.len) @memcpy(self.leaves[end..], p.verified[end..]);
+        const count = end - first;
+        if (workers) |w| {
+            w.parallelForSteal(count, self, hash);
+        } else if (standalone and count > 1) {
+            const lease = try pool.acquireSharedPool();
+            defer lease.release();
+            lease.pool.parallelForSteal(count, self, hash);
+        } else {
+            for (first..end) |i| self.leaves[i] = p.leaf(i);
+        }
+        return cas.hashRaw(std.mem.sliceAsBytes(self.leaves));
+    }
+};
+
+// A mutable registry slot carries its key at the start of the payload.
+// A journal-bound heap is immutable and addressed by its verified root.
+fn publishHeap(storage: cache.ArtifactCache, a: A, payload: Payload, slot: ?Id, indexed: ?Indexed) !Id {
+    if (payload.size() < 32 or payload.size() > std.math.maxInt(u32) - 40) return error.InvalidHeapSize;
+    const blocks = Blocks{ .payload = payload, .leaves = try a.alloc(Id, blockCount(payload.size())) };
+    defer a.free(blocks.leaves);
+    const id = try blocks.compute(slot == null, if (indexed) |batch| batch.workers else null);
+    const write = if (indexed) |batch| batch.write else null;
+    var local_path: [69]u8 = undefined;
+    const path = if (write) |w| &w.path else &local_path;
+    path.* = heapPath(slot orelse id);
+    const io = storage.io;
+    var tmp = try storage.dir.createFileAtomic(io, path, .{ .replace = true });
+    {
+        errdefer tmp.deinit(io);
+        try tmp.file.writeStreamingAll(io, &(magic.* ++ id));
+        for (payload.parts()) |part| if (part.len != 0) try tmp.file.writeStreamingAll(io, part);
+    }
+    // No workspace, allocator, or pool data crosses the handoff.
+    if (write) |w| {
+        w.future = io.async(finishHeap, .{ io, tmp });
+    } else try finishHeap(io, tmp);
+    return id;
+}
+
+fn finishHeap(io: Io, file: Io.File.Atomic) SnapshotWrite.FinishError!void {
+    var tmp = file;
+    defer tmp.deinit(io);
+    try tmp.file.sync(io);
+    try tmp.replace(io);
+}
+
+fn mapHeap(storage: cache.ArtifactCache, a: A, id: Id) !Pending {
+    const path = heapPath(id);
+    const io = storage.io;
+    const f = try storage.dir.openFile(io, &path, .{});
+    defer f.close(io);
+    const len = try f.length(io);
+    if (len < 72 or len > std.math.maxInt(u32)) return error.Corrupt;
+    const b = try store.mapReadOnly(f, io, len);
+    errdefer store.releaseMapping(b);
+    if (!std.mem.eql(u8, b[0..8], magic)) return error.Corrupt;
+    return .{ .mapping = b, .leaves = try a.alloc(Id, blockCount(b.len - 40)) };
+}
+
+pub const VerifiedHeap = struct {
+    mapping: []align(std.heap.page_size_min) const u8,
+
+    pub fn stage(storage: cache.ArtifactCache, payload: B) !Id {
+        return publishHeap(storage, storage.a, .{ .body = payload }, null, null);
+    }
+
+    pub fn open(storage: cache.ArtifactCache, id: Id) !VerifiedHeap {
+        const pending = try mapHeap(storage, storage.a, id);
+        errdefer pending.deinit();
+        defer storage.a.free(pending.leaves);
+        const blocks = Blocks{ .payload = .{ .body = pending.mapping[40..] }, .leaves = pending.leaves };
+        if (!cas.idEql(pending.mapping[8..40].*, id) or !cas.idEql(try blocks.compute(true, null), id)) return error.Corrupt;
+        return .{ .mapping = pending.mapping };
+    }
+
+    pub fn rootId(self: VerifiedHeap) Id {
+        return self.mapping[8..40].*;
+    }
+
+    pub fn bytes(self: VerifiedHeap) B {
+        return self.mapping[40..];
+    }
+
+    pub fn deinit(self: VerifiedHeap) void {
+        store.releaseMapping(self.mapping);
+    }
+};
+
 pub const Pending = struct {
     mapping: []align(std.heap.page_size_min) const u8,
     leaves: []Id,
@@ -413,7 +649,10 @@ fn decode(a: A, b: []align(std.heap.page_size_min) const u8, id: u32, cfg: Cfg, 
     if (count == 0 or count > d.rest.len / 128) return error.Corrupt;
     const files = try a.alloc(File, count);
     const snapshot = try retain(a, cfg);
-    for (files) |*file| file.* = try d.file(id, count, snapshot, hash);
+    for (files) |*file| {
+        file.* = try d.file(id, count, snapshot, hash);
+        file.end = @intCast(b.len - d.rest.len - 40);
+    }
     if (d.rest.len != 0) return error.Corrupt;
     return .{ .mapping = b, .files = files };
 }

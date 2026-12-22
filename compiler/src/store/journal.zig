@@ -5,6 +5,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const Id = [32]u8;
 const Hash = std.crypto.hash.Blake3;
+const Pending = @import("extents.zig").Pending;
 pub const Change = extern struct { key: Id, id: Id };
 const log = "manifest.journal";
 const head = "manifest.head";
@@ -20,7 +21,40 @@ fn digest(x: []const u8, y: []const u8) Id {
     return id;
 }
 
-fn replay(a: A, io: Io, dir: Io.Dir, file: Io.File, keys: []const Id, results: []?Id) !State {
+/// One foreground session owns this index. Never retain a mapping or an
+/// invocation's allocator: both can be gone by the next edit.
+pub const Index = struct {
+    // Each indexed binding costs at least 64 on-disk bytes, so this also
+    // bounds the number of entries. Larger logs use ordinary mapped replay.
+    const budget = 16 * 1024 * 1024;
+    const allocator = std.heap.page_allocator;
+
+    prefix: std.ArrayList(u8) = .empty,
+    chain: Id = @splat(0),
+    latest: std.AutoHashMapUnmanaged(Id, Id) = .empty,
+
+    pub fn deinit(self: *Index) void {
+        self.prefix.deinit(allocator);
+        self.latest.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub fn lookupMany(self: *Index, a: A, io: Io, dir: Io.Dir, keys: []const Id, results: []?Id) !void {
+        try readMany(self, a, io, dir, keys, results);
+    }
+
+    fn beginReplay(self: *Index, mapped: []const u8) !State {
+        // A new head or even an unchanged inode and length cannot prove
+        // that an earlier frame is intact. Compare every retained byte.
+        const prefix = self.prefix.items;
+        if (mapped.len < prefix.len or !@import("os_fast.zig").sameBytes(mapped[0..prefix.len], prefix)) self.deinit();
+        const start = self.prefix.items.len;
+        try self.prefix.appendSlice(allocator, mapped[start..]);
+        return .{ .end = start, .chain = self.chain };
+    }
+};
+
+fn replay(session: ?*Index, a: A, io: Io, dir: Io.Dir, file: Io.File, keys: []const Id, results: []?Id) !State {
     var h: [81]u8 = undefined;
     const data = dir.readFile(io, head, &h) catch |err| switch (err) {
         error.FileNotFound => return .{},
@@ -32,14 +66,20 @@ fn replay(a: A, io: Io, dir: Io.Dir, file: Io.File, keys: []const Id, results: [
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var routing: ?Routing = null;
-    var s: State = .{};
-    // The caller holds the inode lock through replay. Map only the
-    // committed prefix and verify the entire chain before returning.
+    // The caller holds the inode lock through comparison and replay.
     const store = @import("item_store.zig");
     const mapping = if (limit != 0) try store.mapReadOnly(file, io, @intCast(limit)) else null;
     defer if (mapping) |m| store.releaseMapping(m);
+    const mapped: []const u8 = if (mapping) |m| m else &.{};
+    const index = if (limit <= Index.budget) session else null;
+    if (limit > Index.budget) if (session) |old| old.deinit();
+    // Verify the owned suffix itself. Discard partial updates on any error,
+    // including a bad final chain or an allocation failure.
+    errdefer if (index) |idx| idx.deinit();
+    var s: State = if (index) |idx| try idx.beginReplay(mapped) else .{};
+    const source = if (index) |idx| idx.prefix.items else mapped;
     while (limit - s.end >= 80) {
-        const frame = mapping.?[@intCast(s.end)..];
+        const frame = source[@intCast(s.end)..];
         const f = frame[0..80];
         const n = std.mem.readInt(u32, f[8..12], .little);
         if (!std.mem.eql(u8, f[0..8], magic) or n == 0 or !std.mem.eql(u8, f[16..48], &s.chain)) return error.CorruptLog;
@@ -51,7 +91,9 @@ fn replay(a: A, io: Io, dir: Io.Dir, file: Io.File, keys: []const Id, results: [
         s.chain = digest(f[0..48], bytes);
         if (!std.mem.eql(u8, &s.chain, f[48..80])) return error.CorruptLog;
         const page = try Page.load(bytes, n);
-        if (keys.len > page.rows.len) {
+        if (index) |idx| {
+            for (page.rows) |row| try idx.latest.put(Index.allocator, row.key, row.id);
+        } else if (keys.len > page.rows.len) {
             if (routing == null) routing = try Routing.build(arena.allocator(), keys);
             for (page.rows) |row| routing.?.route(row, keys, results);
         } else {
@@ -63,6 +105,11 @@ fn replay(a: A, io: Io, dir: Io.Dir, file: Io.File, keys: []const Id, results: [
     }
     if (limit == end and (s.end != end or !std.mem.eql(u8, &s.chain, h[16..48]))) return error.CorruptLog;
     s.torn = limit < end;
+    if (index) |idx| {
+        idx.prefix.items.len = @intCast(s.end);
+        idx.chain = s.chain;
+        for (keys, results) |key, *value| value.* = idx.latest.get(key);
+    }
     return s;
 }
 
@@ -73,6 +120,10 @@ pub fn lookup(a: A, io: Io, dir: Io.Dir, key: Id) !?Id {
 }
 
 pub fn lookupMany(a: A, io: Io, dir: Io.Dir, keys: []const Id, results: []?Id) !void {
+    try readMany(null, a, io, dir, keys, results);
+}
+
+fn readMany(index: ?*Index, a: A, io: Io, dir: Io.Dir, keys: []const Id, results: []?Id) !void {
     if (keys.len != results.len) return error.LengthMismatch;
     @memset(results, null);
     errdefer @memset(results, null);
@@ -89,7 +140,7 @@ pub fn lookupMany(a: A, io: Io, dir: Io.Dir, keys: []const Id, results: []?Id) !
         else => return err,
     };
     defer file.close(io);
-    _ = try replay(a, io, dir, file, keys, results);
+    _ = try replay(index, a, io, dir, file, keys, results);
 }
 
 pub fn insert(a: A, io: Io, dir: Io.Dir, change: Change) !void {
@@ -97,14 +148,21 @@ pub fn insert(a: A, io: Io, dir: Io.Dir, change: Change) !void {
 }
 
 pub fn insertMany(a: A, io: Io, dir: Io.Dir, changes: []const Change) !void {
-    _ = try publish(a, io, dir, changes, true);
+    _ = try publish(null, a, io, dir, changes, changes.len, &.{});
 }
 
 pub fn commit(a: A, io: Io, dir: Io.Dir, changes: []const Change) !usize {
-    return publish(a, io, dir, changes, false);
+    return publish(null, a, io, dir, changes, 0, &.{});
 }
 
-fn publish(a: A, io: Io, dir: Io.Dir, changes: []const Change, immutable: bool) !usize {
+/// Publish one immutable content binding and its mutable discovery indexes
+/// in the same frame. A conflict must not advance either index.
+pub fn insertIndexed(index: ?*Index, a: A, io: Io, dir: Io.Dir, changes: []const Change, writes: []Pending) !void {
+    std.debug.assert(changes.len >= 2);
+    _ = try publish(index, a, io, dir, changes, 1, writes);
+}
+
+fn publish(index: ?*Index, a: A, io: Io, dir: Io.Dir, changes: []const Change, immutable_prefix: usize, writes: []Pending) !usize {
     const file = try dir.createFile(io, log, .{ .read = true, .truncate = false, .lock = .exclusive });
     defer file.close(io);
     const keys = try a.alloc(Id, changes.len);
@@ -113,24 +171,25 @@ fn publish(a: A, io: Io, dir: Io.Dir, changes: []const Change, immutable: bool) 
     const results = try a.alloc(?Id, changes.len);
     defer a.free(results);
     @memset(results, null);
-    const s = try replay(a, io, dir, file, keys, results);
+    const s = try replay(index, a, io, dir, file, keys, results);
     var seen: std.AutoHashMapUnmanaged(Id, void) = .empty;
     defer seen.deinit(a);
     var dirty: std.ArrayList(Change) = .empty;
     defer dirty.deinit(a);
-    for (changes, results) |row, result| {
+    for (changes, results, 0..) |row, result, i| {
         if ((try seen.getOrPut(a, row.key)).found_existing) return error.DuplicateKey;
         if (result) |old| {
             if (std.mem.eql(u8, &old, &row.id)) continue;
-            if (immutable) return error.KeyConflict;
+            if (i < immutable_prefix) return error.KeyConflict;
         }
         try dirty.append(a, row);
     }
     if (dirty.items.len == 0) return 0;
     const n = std.math.cast(u32, dirty.items.len) orelse return error.TooManyChanges;
-    const bytes = try encode(a, dirty.items);
-    defer a.free(bytes);
-    var f: [80]u8 = undefined;
+    const frame = try encodeFrame(a, dirty.items);
+    defer a.free(frame);
+    const f = frame[0..80];
+    const bytes = frame[80..];
     f[0..8].* = magic.*;
     std.mem.writeInt(u32, f[8..12], n, .little);
     std.mem.writeInt(u32, f[12..16], std.math.cast(u32, bytes.len) orelse return error.TooManyChanges, .little);
@@ -138,16 +197,14 @@ fn publish(a: A, io: Io, dir: Io.Dir, changes: []const Change, immutable: bool) 
     f[48..80].* = digest(f[0..48], bytes);
     // Repair a stale head before reusing torn bytes, so a second crash
     // cannot accidentally publish a replacement frame.
-    if (s.torn) try writeHead(io, dir, s.end, s.chain);
+    if (s.torn) try writeHead(io, dir, s.end, s.chain, null, &.{});
     if (try file.length(io) != s.end) try file.setLength(io, s.end);
-    try file.writePositionalAll(io, &f, s.end);
-    try file.writePositionalAll(io, bytes, s.end + 80);
-    try file.sync(io);
-    try writeHead(io, dir, s.end + 80 + bytes.len, f[48..80].*);
+    try file.writePositionalAll(io, frame, s.end);
+    try writeHead(io, dir, s.end + frame.len, f[48..80].*, file, writes);
     return n;
 }
 
-fn writeHead(io: Io, dir: Io.Dir, end: u64, chain: Id) !void {
+fn writeHead(io: Io, dir: Io.Dir, end: u64, chain: Id, appended: ?Io.File, writes: []Pending) !void {
     var f: [80]u8 = undefined;
     f[0..8].* = magic.*;
     var temp = try dir.createFileAtomic(io, head, .{ .replace = true });
@@ -156,10 +213,22 @@ fn writeHead(io: Io, dir: Io.Dir, end: u64, chain: Id) !void {
     f[16..48].* = chain;
     f[48..80].* = digest(f[0..48], "");
     try temp.file.writePositionalAll(io, &f, 0);
-    try temp.file.sync(io);
+    // The temporary head is invisible. Flush both files under the log
+    // lock, and publish neither on failure. Repair has no new log bytes.
+    var pending = if (appended) |file| io.async(Io.File.sync, .{ file, io }) else null;
+    const head_sync = temp.file.sync(io);
+    if (pending) |*flush| try flush.await(io);
+    try head_sync;
+    // Unpublished log bytes are safe to flush alongside the extents.
+    // Their names must be in place before the head's atomic replacement.
+    try Pending.finish(writes, io);
     try temp.replace(io);
     if (@import("builtin").os.tag != .windows) {
-        const parent: Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+        // Linux lookup-only directory handles use O_PATH, which cannot be fsynced.
+        const linux = @import("builtin").os.tag == .linux;
+        const sync_dir = if (linux) try dir.openDir(io, ".", .{ .iterate = true }) else dir;
+        defer if (linux) sync_dir.close(io);
+        const parent: Io.File = .{ .handle = sync_dir.handle, .flags = .{ .nonblocking = false } };
         try parent.sync(io);
     }
 }
@@ -202,7 +271,8 @@ const Page = struct {
     }
 };
 
-fn encode(a: A, rows: []const Change) ![]u8 {
+// Reserve the header in the same allocation so the append needs one write.
+fn encodeFrame(a: A, rows: []const Change) ![]u8 {
     const keys = try a.alloc(u64, rows.len);
     defer a.free(keys);
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -226,14 +296,15 @@ fn encode(a: A, rows: []const Change) ![]u8 {
         defer a.free(pilots);
         const ptr = try compact.PtrHash.load(pilots);
         const start = 8 + ribbon.len + pilots.len;
-        const bytes = try a.alloc(u8, start + rows.len * @sizeOf(Change));
+        const frame = try a.alloc(u8, 80 + start + rows.len * @sizeOf(Change));
+        const bytes = frame[80..];
         std.mem.writeInt(u32, bytes[0..4], seed, .little);
         std.mem.writeInt(u32, bytes[4..8], @intCast(ribbon.len), .little);
         @memcpy(bytes[8..][0..ribbon.len], ribbon);
         @memcpy(bytes[8 + ribbon.len .. start], pilots);
         const out = std.mem.bytesAsSlice(Change, bytes[start..]);
         for (keys, rows) |k, row| out[ptr.lookup(k)] = row;
-        return bytes;
+        return frame;
     }
     return error.PlacementFailed;
 }
@@ -276,6 +347,30 @@ const Routing = struct {
     }
 };
 
+test "store journal keeps the old generation on either sync failure" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const old: Change = .{ .key = @splat(1), .id = @splat(2) };
+    const next: Change = .{ .key = old.key, .id = @splat(3) };
+    try insert(t.allocator, t.io, tmp.dir, old);
+    inline for (.{ false, true }) |fail_head| {
+        var vtable = t.io.vtable.*;
+        vtable.fileSync = struct {
+            fn sync(_: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+                const size = file.length(t.io) catch return error.InputOutput;
+                if ((size == 80) == fail_head) return error.NoSpaceLeft;
+                try file.sync(t.io);
+            }
+        }.sync;
+        const io = Io{ .userdata = t.io.userdata, .vtable = &vtable };
+        try t.expectError(error.NoSpaceLeft, commit(t.allocator, io, tmp.dir, &.{next}));
+        try t.expectEqual(old.id, (try lookup(t.allocator, t.io, tmp.dir, old.key)).?);
+    }
+    try t.expectEqual(1, try commit(t.allocator, t.io, tmp.dir, &.{next}));
+    try t.expectEqual(next.id, (try lookup(t.allocator, t.io, tmp.dir, old.key)).?);
+}
+
 test "store journal batch routes duplicate and colliding prefixes" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -289,4 +384,47 @@ test "store journal batch routes duplicate and colliding prefixes" {
     try lookupMany(t.allocator, t.io, tmp.dir, &.{ y, x, z, y }, &results);
     try t.expectEqualDeep([4]?Id{ z, y, null, z }, results);
     try t.expectEqualDeep(@as(?Id, y), try lookup(t.allocator, t.io, tmp.dir, x));
+    const update: Change = .{ .key = y, .id = x };
+    try t.expectError(error.KeyConflict, insertIndexed(null, t.allocator, t.io, tmp.dir, &.{ .{ .key = x, .id = z }, update }, &.{}));
+    try t.expectEqualDeep(@as(?Id, z), try lookup(t.allocator, t.io, tmp.dir, y));
+    try insertIndexed(null, t.allocator, t.io, tmp.dir, &.{ .{ .key = x, .id = y }, update }, &.{});
+    try t.expectEqualDeep(@as(?Id, x), try lookup(t.allocator, t.io, tmp.dir, y));
+}
+
+test "store journal session sees other writers, repairs torn frames and rejects in-place corruption" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var index: Index = .{};
+    defer index.deinit();
+    const a = t.allocator;
+    const content: Change = .{ .key = @splat(1), .id = @splat(2) };
+    const root: Change = .{ .key = @splat(3), .id = @splat(4) };
+    const update: Change = .{ .key = root.key, .id = @splat(5) };
+    const keys = [_]Id{ content.key, root.key };
+    var results: [2]?Id = undefined;
+    try insertMany(a, t.io, tmp.dir, &.{ content, root });
+    try index.lookupMany(a, t.io, tmp.dir, &keys, &results);
+    try t.expectEqualDeep([2]?Id{ content.id, root.id }, results);
+
+    const file = try tmp.dir.openFile(t.io, log, .{ .mode = .read_write });
+    defer file.close(t.io);
+    const first_end = try file.length(t.io);
+    try insertIndexed(null, a, t.io, tmp.dir, &.{ content, update }, &.{});
+    try index.lookupMany(a, t.io, tmp.dir, &keys, &results);
+    try t.expectEqualDeep([2]?Id{ content.id, update.id }, results);
+    try t.expectError(error.KeyConflict, insertIndexed(&index, a, t.io, tmp.dir, &.{ .{ .key = content.key, .id = root.id }, root }, &.{}));
+
+    try file.setLength(t.io, try file.length(t.io) - 1);
+    try index.lookupMany(a, t.io, tmp.dir, &keys, &results);
+    try t.expectEqualDeep([2]?Id{ content.id, root.id }, results);
+    try insertIndexed(&index, a, t.io, tmp.dir, &.{ content, update }, &.{});
+    try index.lookupMany(a, t.io, tmp.dir, &keys, &results);
+    try t.expectEqualDeep([2]?Id{ content.id, update.id }, results);
+
+    // Change a payload byte in the first frame without changing the head.
+    try file.writePositionalAll(t.io, &.{0}, first_end - 1);
+    try t.expectError(error.CorruptLog, index.lookupMany(a, t.io, tmp.dir, &keys, &results));
+    try t.expectEqualDeep([2]?Id{ null, null }, results);
+    try t.expectError(error.CorruptLog, insertIndexed(&index, a, t.io, tmp.dir, &.{ content, root }, &.{}));
 }

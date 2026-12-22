@@ -1740,6 +1740,36 @@ test "registry BZDH rejects wrong identity, damaged magic, changed payload and t
     try t.expectError(error.Corrupt, scope.openHeap(a, key, 0, .{}, true));
 }
 
+test "declaration heap rejects a changed second block and a valid heap under the wrong root" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scope = try registry.Registry.open(gpa, t.io, tmp.dir);
+    defer scope.close();
+    const data = try gpa.alloc(u8, registry.block_size + 1);
+    defer gpa.free(data);
+    @memset(data, 1);
+    const heap = registry.VerifiedHeap;
+    const id = try heap.stage(scope.storage, data);
+    const path = registry.heapPath(id);
+    {
+        const mapped = try heap.open(scope.storage, id);
+        defer mapped.deinit();
+        try t.expectEqualSlices(u8, data, mapped.bytes());
+    }
+    {
+        const file = try scope.storage.dir.openFile(t.io, &path, .{ .mode = .read_write });
+        defer file.close(t.io);
+        try file.writePositionalAll(t.io, &.{2}, 40 + registry.block_size);
+    }
+    try t.expectError(error.Corrupt, heap.open(scope.storage, id));
+    data[0] = 3;
+    const other = try heap.open(scope.storage, try heap.stage(scope.storage, data));
+    defer other.deinit();
+    try scope.storage.dir.writeFile(t.io, .{ .sub_path = &path, .data = other.mapping });
+    try t.expectError(error.Corrupt, heap.open(scope.storage, id));
+}
+
 test "registry parallel loader shares a multi-block module tree and honors opt-out" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // HOME injection needs PosixBlock.
     const t = std.testing;

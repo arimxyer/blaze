@@ -6,6 +6,18 @@ const Io = std.Io;
 const L = std.os.linux;
 const W = std.os.windows;
 const Bytes = []const u8;
+
+/// Compare full byte witnesses, including their lengths. Use libc's
+/// CPU-dispatched comparison when the host links it.
+pub fn sameBytes(a: Bytes, b: Bytes) bool {
+    if (a.len != b.len) return false;
+    if (a.len == 0) return true;
+    const c = struct {
+        extern "c" fn memcmp([*]const u8, [*]const u8, usize) c_int;
+    };
+    return if (@import("builtin").link_libc) c.memcmp(a.ptr, b.ptr, a.len) == 0 else std.mem.eql(u8, a, b);
+}
+
 pub const Entry = struct {
     name: Bytes,
     kind: Io.File.Kind,
@@ -119,6 +131,15 @@ extern "c" fn clonefile([*:0]const u8, [*:0]const u8, u32) c_int;
 pub fn adviseMapping(mapping: []align(std.heap.page_size_min) const u8) void {
     if (os == .macos and mapping.len >= 256 * 1024) _ = std.c.madvise(@constCast(mapping.ptr), mapping.len, std.c.MADV.WILLNEED);
 }
+
+/// Only for dedicated pages whose contents no test child can borrow.
+/// If the kernel refuses the hint, ordinary copy-on-write is still safe.
+pub fn adviseParentOnly(mapping: []align(std.heap.page_size_min) u8) void {
+    if (os != .linux) return;
+    std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.DONTFORK) catch |err|
+        std.log.warn("cannot exclude compiler pages from fork: {s}", .{@errorName(err)});
+}
+
 pub fn adviseRead(file: Io.File, size: u64) void {
     if (os != .macos or size < 256 * 1024) return;
     const hint = extern struct { offset: i64, count: i32 }{ .offset = 0, .count = @intCast(@min(size, 16 * 1024 * 1024)) };
