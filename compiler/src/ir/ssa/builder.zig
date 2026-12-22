@@ -539,6 +539,16 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .extern_addr, .ty = .ptr, .lhs = sym_id });
     }
 
+    /// Stored in the otherwise unused rhs of extern_addr. CSE compares this
+    /// column and SSA rewrites copy it, so the property outlives the name.
+    pub const RETURNS_TWICE: u32 = 1;
+
+    /// Address of a function such as _setjmp whose call can return again.
+    /// Register allocation keeps the caller's live spill slots intact.
+    pub fn externAddrReturnsTwice(self: *SsaBuilder, sym_id: u32) !ValueId {
+        return self.emitBody(.{ .op = .extern_addr, .ty = .ptr, .lhs = sym_id, .rhs = RETURNS_TWICE });
+    }
+
     pub fn callIndirect(self: *SsaBuilder, callee_ptr: ValueId, ret_type: IrType, args: []const ValueId) !ValueId {
         return self.emitCall(.call_indirect, self.resolve(callee_ptr), ret_type, args);
     }

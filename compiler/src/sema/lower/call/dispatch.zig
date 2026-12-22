@@ -169,8 +169,16 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             const top = try b.globalAddr(runtime_helpers.CATCH_TOP_OFF);
             try b.store64(frame, try b.load64(top, 0), 0);
             try b.store64(top, frame, 0);
+            // longjmp keeps the closure's writes, but the CFG shows only the
+            // state before this call to the caught block. An atomic access
+            // makes each cleanup flag escape, so SSA promotion cannot revive
+            // a value that the closure already dropped.
+            for (self.held_locks.items) |held| {
+                _ = try b.atomicLoad(.u64, if (held.file_offset != null) held.slot else held.delta);
+            }
             const sym = try self.out.module.internExternSym(self.gpa, "_setjmp");
-            const resumed = try emitCall(b, .{ .indirect = try b.externAddr(sym) }, .u64, &.{try b.add(frame, try b.constU64(16))});
+            const setjmp = try b.externAddrReturnsTwice(sym);
+            const resumed = try emitCall(b, .{ .indirect = setjmp }, .u64, &.{try b.add(frame, try b.constU64(16))});
             const normal = try b.createBlock();
             const caught = try b.createBlock();
             const done = try b.createBlock();

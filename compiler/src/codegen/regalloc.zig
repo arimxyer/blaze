@@ -217,6 +217,12 @@ pub fn For(comptime Config: type) type {
             return null;
         }
 
+        /// First position where an existing value can cross a call.
+        /// Parameters are materialized in the prologue.
+        fn liveFrom(op: Op, start: u32, v: usize) u32 {
+            return if (op == .param) 0 else if (start == v) start + 1 else start;
+        }
+
         pub const Allocation = struct {
             locs: []Loc,
             use_count: []u32,
@@ -284,6 +290,8 @@ pub fn For(comptime Config: type) type {
         /// In forward block order, every intervening predecessor exit lies
         /// between definition and use. No live-in propagation can extend an
         /// interval. Phi inputs are consumed at predecessor exits.
+        /// This path never spills, so a returns-twice call needs no care:
+        /// longjmp restores every register that can cross the call.
         pub fn tryForward(scratch: Allocator, func: *const Function, callee_clobbers: ?[]const u32) !?Allocation {
             const n = func.insts.len;
             if (n == 0 or n > 256 or func.param_count > max_params) return null;
@@ -436,6 +444,7 @@ pub fn For(comptime Config: type) type {
             var call_positions: std.ArrayListUnmanaged(u32) = .empty;
 
             var any_out_of_order = false;
+            var returns_twice = false;
             const entry_has_preds = func.predsOf(0).len != 0;
             // ValueIds index instructions. Compact only when non-value
             // instructions would otherwise push a small function over 128.
@@ -587,6 +596,7 @@ pub fn For(comptime Config: type) type {
                                 }
                             }
                         },
+                        .extern_addr => returns_twice = returns_twice or rhss[i] == ssa.SsaBuilder.RETURNS_TWICE,
                         else => if (op.isBinary()) {
                             try uses.record(b_idx, lhss[i], i);
                             try uses.record(b_idx, rhss[i], i);
@@ -656,7 +666,7 @@ pub fn For(comptime Config: type) type {
                 }
                 for (iv_start, 0..) |start, v| {
                     if (start == NONE) continue;
-                    const first = if (ops[v] == .param) 0 else if (start == v) start + 1 else start;
+                    const first = liveFrom(ops[v], start, v);
                     var l = n + calls_before[first];
                     var r = n + calls_before[iv_end[v]];
                     while (l < r) {
@@ -816,6 +826,22 @@ pub fn For(comptime Config: type) type {
                 }
             }
 
+            // longjmp restores callee-saved registers but not the frame. Code
+            // outside a value's linear interval can run before the second
+            // return, so a value live across such a call owns its slot.
+            const twice_before: []const u32 = if (returns_twice) blk: {
+                const before = try scratch.alloc(u32, n_insts + 1);
+                @memset(before, 0);
+                for (call_positions.items) |pos| {
+                    if (ops[pos] != .call_indirect) continue;
+                    // Be conservative if a rewrite hides the marked address.
+                    const target = auxs[pos];
+                    if (ops[target] != .extern_addr or rhss[target] == ssa.SsaBuilder.RETURNS_TWICE) before[pos + 1] = 1;
+                }
+                for (1..before.len) |pos| before[pos] += before[pos - 1];
+                break :blk before;
+            } else &.{};
+
             // Assign slots after eviction to cover the entire original interval.
             if (mode == .native) {
                 const spill_free_at = try scratch.alloc(u32, n_insts);
@@ -825,10 +851,11 @@ pub fn For(comptime Config: type) type {
                         const i: u32 = if (alloc_order) |ord| ord[ord_idx] else @intCast(ord_idx);
                         if ((ops[i] == .param) != params or locs[i].tag != .spill) continue;
                         const start = if (params) 0 else iv_start[i];
-                        var slot: u32 = 0;
+                        const owned = returns_twice and twice_before[liveFrom(ops[i], iv_start[i], i)] < twice_before[iv_end[i]];
+                        var slot: u32 = if (owned) spill_count else 0;
                         while (slot < spill_count and spill_free_at[slot] > start) slot += 1;
                         if (slot == spill_count) spill_count += 1;
-                        spill_free_at[slot] = iv_end[i] + 1;
+                        spill_free_at[slot] = if (owned) NONE else iv_end[i] + 1;
                         locs[i].val = slot * 8;
                     }
                 }
@@ -972,4 +999,47 @@ test "regalloc spills a cold parameter before a longer live loop condition" {
     const cond = func.insts.items(.lhs)[func.blocks.items[loop].inst_end - 1];
     try std.testing.expect(scan.locs[cond].tag == .reg);
     try std.testing.expect(scan.frame_size > scan.spills_base);
+}
+
+test "regalloc never reuses a spill slot that is live across a returns-twice call" {
+    const arm = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // An ordinary call is the control: its disjoint successors share slots.
+    for ([_]bool{ false, true }) |twice| {
+        var b = try ssa.SsaBuilder.init(a, "twice", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const caught = try b.createBlock();
+        const normal = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        var values: [24]ValueId = undefined;
+        for (&values, 1..) |*v, i| v.* = try b.add(x, try b.constU64(i));
+        const target = if (twice) try b.externAddrReturnsTwice(0) else try b.externAddr(0);
+        try b.branch(try b.callIndirect(target, .u64, &.{x}), caught, normal);
+        b.switchToBlock(caught);
+        var sum = x;
+        for (values) |v| sum = try b.add(sum, v);
+        try b.ret(sum);
+        // This block runs before the second return but follows the last
+        // linear use of every value that the caught block reads.
+        b.switchToBlock(normal);
+        for (&values, 1..) |*v, i| v.* = try b.mul(x, try b.constU64(i));
+        _ = try b.callIndirect(try b.externAddr(1), .u64, &.{x});
+        sum = x;
+        for (values) |v| sum = try b.add(sum, v);
+        try b.ret(sum);
+        const func = try b.finish();
+        const scan = try arm.referenceAllocate(a, &func, .native, &.{});
+        const before = func.blocks.items[entry];
+        const after = func.blocks.items[normal];
+        var shared = false;
+        for (scan.locs[before.inst_start..before.inst_end]) |v| {
+            if (v.tag != .spill) continue;
+            for (scan.locs[after.inst_start..after.inst_end]) |w| shared = shared or (w.tag == .spill and w.val == v.val);
+        }
+        try std.testing.expectEqual(!twice, shared);
+    }
 }
