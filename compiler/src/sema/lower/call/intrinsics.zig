@@ -221,11 +221,12 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
                 (site.namespace == .File and site.op == .options)))
             return try self.newOpenOptions();
         if (scoped_owner == null and args.len == 1 and site.namespace == .File) {
+            const masks = root.runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env).flags();
             if (site.op == .create_new)
-                return try self.openFile(args[0], try self.b.constU64(0xa02), try self.b.constU64(0o666));
+                return try self.openFile(args[0], try self.b.constU64(masks.create | masks.exclusive | 2), try self.b.constU64(0o666));
             const create = site.op == .create;
             if (create or site.op == .open)
-                return try self.openFile(args[0], try self.b.constU64(if (create) 0x601 else 0), try self.b.constU64(0o666));
+                return try self.openFile(args[0], try self.b.constU64(if (create) masks.create | masks.truncate | 1 else 0), try self.b.constU64(0o666));
         }
         if (args.len == 1 and (site.namespace == .Metadata or site.namespace == .MetadataExt or
             (scoped_owner == null and site.namespace == .File and site.op == .metadata)))

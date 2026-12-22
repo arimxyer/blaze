@@ -170,8 +170,13 @@ pub fn associatedOwner(self: *FnLowerer, segs: PathSegs, owner: SymId) !TypeId {
     }
     if (self.subst.lookup(owner)) |ty| return ty;
     if (primitiveFromName(self.tokSlice(segs.toks[0]))) |ty| return ty;
-    const item = try self.scopedOwner(segs) orelse
-        (if (segs.len == 2) self.res.lookupType(owner) else null) orelse return typeck.TY_ERROR;
+    if (try self.scopedOwner(segs)) |item| return self.tctx.item_to_type.get(item) orelse typeck.TY_ERROR;
+    const item = self.res.lookupType(owner) orelse return typeck.TY_ERROR;
+    // Unrelated declarations do not shadow the prelude. Leave omitted
+    // generic arguments to constructor inference, as for a bare Vec::new().
+    if (std.mem.eql(u8, owner_name, "String")) return self.tctx.internString(self.gpa);
+    if (std.mem.eql(u8, owner_name, "Vec") or std.mem.eql(u8, owner_name, "Box") or
+        std.mem.eql(u8, owner_name, "Option") or std.mem.eql(u8, owner_name, "Result")) return typeck.TY_ERROR;
     return self.tctx.item_to_type.get(item) orelse typeck.TY_ERROR;
 }
 

@@ -263,11 +263,14 @@ pub fn captureFragment(input: []const MToken, start: usize, frag: Fragment, foll
 }
 
 fn scanFragment(input: []const MToken, start: usize, kind: Fragment, follow: ?MToken, repeated_type: bool) ?usize {
+    // Inherited visibility also matches at the end of a delimited group.
+    if (start == input.len and kind == .vis) return start;
     if (start >= input.len) return null;
     // Internal dispatch arms often start with @. A broad expression
     // matcher must not take that marker away from the literal arm.
     if (kind == .expr and input[start].tag == .kw_mut) return null;
     if ((kind == .expr or kind == .ty or kind == .path) and input[start].tag == .at) return null;
+    if (kind == .path and (input[start].tag == .question or input[start].tag == .lifetime)) return null;
     switch (kind) {
         .unknown => return start + 1,
         .ident => {
@@ -333,8 +336,14 @@ fn scanFragment(input: []const MToken, start: usize, kind: Fragment, follow: ?MT
                     if (follow) |f| {
                         if (i > start and tokEql(input[i], f)) return i;
                     }
-                    // In $ret:ty $body:block a brace starts the body.
-                    if (is_ty_like and i > start and input[i].tag == .l_brace and input[i - 1].tag != .bang) return i;
+                    // A trailing separator before the body cannot start another
+                    // type. Braces belong to a type only in a macro invocation.
+                    if (is_ty_like and input[i].tag == .l_brace and (i == start or input[i - 1].tag != .bang))
+                        return if (i == start) null else i;
+                    // The enclosing matcher owns the generic list's `>` and
+                    // default `=` even when an optional bound ends the pattern.
+                    if (is_ty_like and (input[i].tag == .colon or input[i].tag == .gt or input[i].tag == .eq))
+                        return if (i == start) null else i;
                     // In `$($t:ty)*` there is no separator. A new type after a
                     // completed path or group starts the next capture. Keep path
                     // continuations, generic arguments and bounds together.

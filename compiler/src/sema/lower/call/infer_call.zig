@@ -15,6 +15,38 @@ const reverseType = @import("construct.zig").reverseType;
 const InferenceContext = @import("inference.zig").InferenceContext;
 const InferredBinding = @import("inference.zig").InferredBinding;
 
+// A closure can be called from a different file or a macro argument. Resolve
+// the function and its explicit arguments in the closure's defining scope.
+fn scopedReturn(self: *FnLowerer, fi: FileId, ctx: *const InferenceContext, segments: FnLowerer.PathSegs, tf: ?[2]u32) !?TypeId {
+    var frame: @import("../iter.zig").IteratorFrame = .{
+        .file_id = fi,
+        .scope = ctx.subst.scope orelse self.res.file_scopes.items[fi],
+        .item_id = root.NONE,
+        .self_ty = ctx.self_ty,
+        .subst = ctx.subst,
+        .macro_ast = ctx.macro_ast,
+        .use_aliases = ctx.use_aliases,
+    };
+    frame.exchange(self);
+    defer frame.exchange(self);
+    var owner = typeck.TY_ERROR;
+    const item = try @import("construct.zig").scopedFunction(self, segments) orelse blk: {
+        if (tf == null) return null;
+        const method = try self.associatedPathMethod(segments) orelse return null;
+        owner = method.ty;
+        break :blk method.item;
+    };
+    if (tf == null) return if (self.tctx.fn_sigs.get(item)) |sig| sig.ret_ty else null;
+    const decl = self.res.items.get(item);
+    const params = try typeck.extractFnGenericParams(self.gpa, self.ws, decl.file_id, decl.ast_node);
+    var types: [4]TypeId = @splat(typeck.TY_ERROR);
+    var constants: [4]u64 = @splat(0);
+    var present: [4]bool = @splat(false);
+    try self.parseFnArgs(params, tf, &types, &constants, &present);
+    const spec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, item, owner, types, constants, false);
+    return spec.ret_ty;
+}
+
 pub fn inferCall(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *const InferenceContext, bindings: *std.ArrayListUnmanaged(InferredBinding)) anyerror!TypeId {
     const a = ctx.macro_ast orelse &self.ws.files.items(.ast)[fi];
     const l = &self.ws.files.items(.lexed)[fi];
@@ -66,16 +98,24 @@ pub fn inferCall(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *const Infe
                 const in_t = if (args.len >= 1) try self.inferAstExprType(fi, args[0], ctx, bindings) else typeck.TY_USIZE;
                 return self.variantHint(segments, pe, try self.tctx.internOption(self.gpa, in_t), .option_ty, .{ .file = fi, .ctx = ctx });
             }
-            const last_nm = resolve.tokText(s, l, pe - 1);
+            if (segments.len == 0) return typeck.TY_ERROR;
+            const leaf = segments.toks[segments.len - 1];
+            const tf = @import("generic_call.zig").segmentTurbofish(l, leaf, pe);
+            if ((segments.len >= 2 or tf != null) and l.tokens.items(.tag)[ps] != .lt) {
+                if (try scopedReturn(self, fi, ctx, segments, tf)) |ty| return ty;
+            }
+            const last_nm = variant_name;
             const nm_sym = try self.ws.interner.intern(self.gpa, last_nm);
-            if (pe >= ps + 3) {
-                const owner_nm = resolve.tokText(s, l, pe - 3);
+            if (segments.len >= 2) {
+                const owner_nm = resolve.tokText(s, l, segments.toks[segments.len - 2]);
                 if (std.mem.eql(u8, owner_nm, "Command") and std.mem.eql(u8, last_nm, "new"))
                     return self.tctx.internHost(self.gpa, self.ws, .Command);
                 if (std.mem.eql(u8, owner_nm, "fs") and std.mem.eql(u8, last_nm, "metadata"))
                     return self.tctx.internResult(self.gpa, try self.tctx.internMetadata(self.gpa), try self.tctx.internIoError(self.gpa));
-                if (std.mem.eql(u8, owner_nm, "String") and (std.mem.eql(u8, last_nm, "new") or std.mem.eql(u8, last_nm, "from")))
-                    return self.tctx.internString(self.gpa);
+                if (std.mem.eql(u8, owner_nm, "String") and (std.mem.eql(u8, last_nm, "new") or std.mem.eql(u8, last_nm, "from"))) {
+                    const string_ty = try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, fi, ps, leaf - 1, &scope);
+                    if (self.tctx.types.items(.tag)[string_ty] == .string_ty) return string_ty;
+                }
                 if (std.mem.eql(u8, owner_nm, "VecDeque") and (std.mem.eql(u8, last_nm, "new") or std.mem.eql(u8, last_nm, "with_capacity")))
                     return self.tctx.internDeque(self.gpa, typeck.TY_ERROR);
                 if (std.mem.eql(u8, owner_nm, "Vec") and (std.mem.eql(u8, last_nm, "new") or std.mem.eql(u8, last_nm, "with_capacity")))
@@ -89,7 +129,7 @@ pub fn inferCall(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *const Infe
                 } else null;
                 if (!shadowed and local_alias == null and args.len == 1 and std.mem.eql(u8, last_nm, "finish") and std.mem.eql(u8, owner_nm, "Hasher") and
                     (segments.len == 2 or (segments.len >= 3 and std.mem.eql(u8, resolve.tokText(s, l, segments.toks[segments.len - 3]), "hash")))) return typeck.TY_U64;
-                const ty = local_alias orelse try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, fi, ps, pe - 2, &scope);
+                const ty = local_alias orelse try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, fi, ps, leaf - 1, &scope);
                 if (std.mem.eql(u8, last_nm, "new") or std.mem.eql(u8, last_nm, "with_capacity")) switch (self.tctx.types.items(.tag)[ty]) {
                     .map_ty, .set_ty => return ty,
                     else => {},

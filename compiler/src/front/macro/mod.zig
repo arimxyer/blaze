@@ -56,6 +56,7 @@ pub const ExpandError = error{
     MaxExpansionDepth,
     ExpansionLimit,
     UnknownMacro,
+    AmbiguousMacroImport,
     NoMatchingRule,
     CompileError,
     MissingVirtualFile,
@@ -66,6 +67,14 @@ pub const MacroImport = struct {
     alias: []const u8,
     package_name: []const u8,
     engine: *const MacroEngine,
+
+    // Tokens retain their source slices through forwarding substitutions.
+    // Key by that identity so sibling modules can import different aliases.
+    pub const Calls = std.AutoHashMapUnmanaged([*]const u8, struct {
+        def: ?*const MacroDef,
+        qualifier: []const u8,
+        glob: bool,
+    });
 
     pub fn preserveCall(package_name: []const u8, name: []const u8) bool {
         // Match the defining package even when Cargo renamed the dependency.
@@ -104,12 +113,60 @@ pub fn isAnyhowMacro(name: []const u8) bool {
 
 pub const virtual_out_dir = "/__blaze_ram_out__";
 
+/// Inputs read outside the normal source walk. Expansion workers can probe
+/// several paths before finding a module, so absence is a dependency too.
+pub const Observations = struct {
+    const cas = @import("../../cas.zig");
+    arena: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+    files: std.StringHashMapUnmanaged(?cas.ContentId) = .empty,
+    aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
+    incomplete: std.atomic.Value(bool) = .init(false),
+    /// A file-local observer marks its rendering as externally dependent
+    /// without losing the actual input from the enclosing workspace.
+    forward: ?*Observations = null,
+
+    pub fn skip(self: *Observations) void {
+        self.incomplete.store(true, .monotonic);
+        if (self.forward) |parent| parent.skip();
+    }
+
+    pub fn file(self: *Observations, io: std.Io, path: []const u8, bytes: ?[]const u8) void {
+        if (self.forward) |parent| {
+            self.incomplete.store(true, .monotonic);
+            return parent.file(io, path, bytes);
+        }
+        const digest = if (bytes) |data| cas.hashRaw(data) else null;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.files.get(path)) |old| {
+            if (!std.meta.eql(old, digest)) self.skip();
+            return;
+        }
+        const key = self.arena.dupe(u8, path) catch return self.skip();
+        self.files.put(self.arena, key, digest) catch self.skip();
+    }
+
+    pub fn alias(self: *Observations, io: std.Io, path: []const u8, resolved: []const u8) !void {
+        if (std.mem.eql(u8, path, resolved)) return;
+        if (self.forward) |parent| {
+            self.incomplete.store(true, .monotonic);
+            return parent.alias(io, path, resolved);
+        }
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        try self.aliases.put(self.arena, try self.arena.dupe(u8, path), try self.arena.dupe(u8, resolved));
+    }
+};
+
 pub const ExpandOptions = struct {
+    observations: ?*Observations = null,
     out_dir: ?*const std.StringHashMapUnmanaged([]u8) = null,
     file_path: []const u8 = "",
     module_path: []const u8 = "",
     inherited: []const MacroDef = &.{},
     imports: []const MacroImport = &.{},
+    imported_calls: MacroImport.Calls = .empty,
     env_vars: []const EnvVar = &.{},
     virtual_files: []const VirtualFile = &.{},
     io: ?std.Io = null,

@@ -194,9 +194,9 @@ pub fn lowerIndexReference(self: *FnLowerer, node: NodeIndex, index: NodeIndex, 
     return self.lowerIndexAddrWithVal(base, try self.lowerExpr(index), mutable);
 }
 
-// Q in impl<Q> Index<&Q> need not appear in Self. Match the method's
-// borrowed parameter and keep its binding in the specialization key.
-fn borrowedIndex(self: *FnLowerer, ty: TypeId, idx: Val, mutable: bool) !?root.FnId {
+// In Index<Q> and Index<&Q>, Q may not appear in Self. Infer it from the
+// key and keep it in the specialization key even for a non-generic receiver.
+fn genericIndexMethod(self: *FnLowerer, ty: TypeId, idx: Val, mutable: bool) !?root.FnId {
     const trait = self.ws.interner.lookup(if (mutable) "IndexMut" else "Index") orelse return null;
     const name = self.ws.interner.lookup(if (mutable) "index_mut" else "index") orelse return null;
     const owner = self.tctx.structNameSym(ty) orelse return null;
@@ -206,34 +206,29 @@ fn borrowedIndex(self: *FnLowerer, ty: TypeId, idx: Val, mutable: bool) !?root.F
     const info = ast.fnInfo(self.res.items.items(.ast_node)[item]);
     if (info.params.len != 2) return null;
     const param = ast.nodes.items(.rhs)[info.params[1]];
-    if (param == parser.null_node or ast.nodes.items(.tag)[param] != .ty_ref) return null;
+    if (param == parser.null_node) return null;
+    const borrowed = ast.nodes.items(.tag)[param] == .ty_ref;
+    if (borrowed) {
+        const key_tag = self.tctx.types.items(.tag)[idx.ty];
+        if (key_tag != .ref_imm and key_tag != .ref_mut) return null;
+    }
     var subst = try root.implReceiverSubst(self.gpa, self.ws, self.res, self.tctx, item, ty);
     if (try root.resolveLowerType(self.gpa, self.ws, self.res, self.tctx, fi, param, &subst) == idx.ty)
         return try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, ty, @splat(typeck.TY_ERROR));
-    const inner = ast.nodes.get(ast.nodes.items(.lhs)[param]);
+    const inner = ast.nodes.get(if (borrowed) ast.nodes.items(.lhs)[param] else param);
     if (inner.tag != .ty_path or inner.rhs != inner.lhs + 1) return null;
     const sym = self.ws.interner.lookup(root.resolve.tokText(self.ws.files.items(.src)[fi], &self.ws.files.items(.lexed)[fi], inner.lhs)) orelse return null;
     const generics = try typeck.extractImplGenericParams(self.gpa, self.ws, fi, self.res.items.items(.impl_node)[item]);
     const slot = FnLowerer.genericIndex(generics, sym) orelse return null;
-    const q = self.tctx.derefType(idx.ty);
+    const q = if (borrowed) self.tctx.derefType(idx.ty) else idx.ty;
     if (subst.lookup(sym) != null) return null;
     if (subst.len == subst.params.len) return error.TooManyParams;
     subst.add(sym, q);
     if (try root.resolveLowerType(self.gpa, self.ws, self.res, self.tctx, fi, param, &subst) != idx.ty) return null;
     var args: [4]TypeId = @splat(typeck.TY_ERROR);
+    if (slot >= args.len) return error.TooManyParams;
     args[slot] = q;
-    const id = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, ty, args);
-    // The shared mono resolver only binds impl-only arguments for From.
-    var spec = self.out.fn_specs.items[id];
-    if (spec.subst.lookup(sym) == null) {
-        if (self.out.wave_parent != null) return error.RequiresOwner;
-        spec.subst = subst;
-        spec.params[1].ty = idx.ty;
-        spec.ret_ty = try root.resolveLowerType(self.gpa, self.ws, self.res, self.tctx, fi, info.ret_ty, &subst);
-        self.out.fn_abis.items[id] = try root.computeFnAbiFromSpec(self.tctx, item, id, &spec);
-        self.out.fn_specs.items[id] = spec;
-    }
-    return id;
+    return try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, ty, args);
 }
 
 // Keep fat references intact until the caller chooses to borrow, load or store.
@@ -287,9 +282,8 @@ pub fn lowerIndexAddrWithVal(self: *FnLowerer, initial: Val, idx: Val, mutable: 
                 const callee = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, owner, @splat(typeck.TY_ERROR));
                 return self.emitPreEvaluatedCall(callee, recv, &.{if (nominal) idx else try self.loadThroughRefs(idx)});
             }
-            const key_tag = self.tctx.types.items(.tag)[idx.ty];
-            if (nominal and (key_tag == .ref_imm or key_tag == .ref_mut)) {
-                if (try borrowedIndex(self, ty, idx, mutable)) |callee| {
+            if (nominal) {
+                if (try genericIndexMethod(self, ty, idx, mutable)) |callee| {
                     if (mutable) try self.requireMutablePath(indexed.ty, ty);
                     return self.emitPreEvaluatedCall(callee, indexed, &.{idx});
                 }

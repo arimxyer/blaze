@@ -369,6 +369,7 @@ pub fn lookupEnumVariant(self: *const TypeContext, ty_in: TypeId, variant_name: 
                 .payload_tys = self.enum_payload_tys.items[p_starts[vi] .. p_starts[vi] + p_lens[vi]],
                 .field_names = self.enum_payload_field_names.items[p_starts[vi] .. p_starts[vi] + p_lens[vi]],
                 .is_struct = is_structs[vi],
+                .is_tuple = self.enum_variants.items(.is_tuple)[vi],
             };
         }
     }

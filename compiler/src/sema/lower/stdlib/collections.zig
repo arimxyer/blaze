@@ -14,6 +14,7 @@ const hashCall = @import("collection_hash.zig").hashCall;
 const hashTable = @import("collection_hash.zig").hashTable;
 const indexRecord = @import("collection_hash.zig").indexRecord;
 const prepareIndex = @import("collection_hash.zig").prepareIndex;
+const internPayloadEnum = @import("../../typeck/intern.zig").internPayloadEnum;
 
 pub fn newBuffer(self: *FnLowerer, ty: TypeId) !Val {
     return .{ .kind = .agg_ptr, .ty = ty, .val = try self.zeroedSlot(ty) };
@@ -113,21 +114,11 @@ fn entryType(self: *FnLowerer, map: TypeId) !TypeId {
         if (field.ty == reference) return @intCast(tid);
     }
     const slot = try ctx.createAnonStruct(gpa, marker, &.{ .empty, .empty }, &.{ reference, ctx.types.items(.a)[map] });
-    const payload: u32 = @intCast(ctx.enum_payload_tys.items.len);
-    try ctx.enum_payload_tys.append(gpa, slot);
-    try ctx.enum_payload_field_names.append(gpa, .empty);
-    const start: u32 = @intCast(ctx.enum_variants.len);
-    inline for (.{ "Occupied", "Vacant" }, 0..) |name, i| {
-        try ctx.enum_variants.append(gpa, .{ .name = try self.ws.interner.intern(gpa, name), .discr = i, .payload_start = payload, .payload_len = 1 });
-    }
-    const eid: u32 = @intCast(ctx.enums.len);
-    try ctx.enums.append(gpa, .{ .item_id = NONE, .name = owner, .variant_start = start, .variant_count = 2, .has_payload = true, .size = 0, .@"align" = 1, .layout_state = .pending });
     // Nominal enum identity is unique. Subsequent lookups use the map reference above.
-    const tid: TypeId = @intCast(ctx.types.len);
-    const pair = [_]u32{ eid, 0 };
-    try ctx.types.append(gpa, .{ .tag = .enum_ty, .a = eid, .b = 0, .hash = std.hash.Wyhash.hash(@backingInt(typeck.TypeTag.enum_ty), std.mem.asBytes(&pair)) });
-    _ = ctx.layoutOf(tid);
-    return tid;
+    return internPayloadEnum(ctx, gpa, owner, &.{
+        try self.ws.interner.intern(gpa, "Occupied"),
+        try self.ws.interner.intern(gpa, "Vacant"),
+    }, slot, 0, 2);
 }
 
 fn entrySlotMethod(self: *FnLowerer, slot: Val, name: []const u8, args: []const NodeIndex) anyerror!?Val {

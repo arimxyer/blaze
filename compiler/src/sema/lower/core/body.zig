@@ -280,6 +280,19 @@ pub fn buildParamIrTypes(tctx: *const typeck.TypeContext, spec: *const MonoFnSpe
     return param_ir_types;
 }
 
+pub fn incomingValue(tc: *const typeck.TypeContext, ty: TypeId, incoming: []const ValueId, next: *u8) Val {
+    if (ty == typeck.TY_VOID) return .{ .kind = .void_val, .ty = ty };
+    const pair = isPairType(tc, ty);
+    const i = next.*;
+    next.* += if (pair) @as(u8, 2) else 1;
+    return .{
+        .kind = if (pair) pairKind(tc, ty) else if (tc.isAggregate(ty)) .agg_ptr else .scalar,
+        .ty = ty,
+        .val = incoming[i],
+        .len = if (pair) incoming[i + 1] else NONE,
+    };
+}
+
 pub fn lowerFunctionBody(
     gpa: Allocator,
     ws: *workspace.Workspace,
@@ -344,14 +357,7 @@ pub fn lowerFunctionBody(
             continue;
         }
         if (p.pat_node != parser.null_node and lowerer.ast().nodes.items(.tag)[p.pat_node] != .pat_ident) {
-            const pair = isPairType(tctx, p.ty);
-            const param_val = Val{
-                .kind = if (pair) pairKind(tctx, p.ty) else if (tctx.isAggregate(p.ty)) .agg_ptr else .scalar,
-                .ty = p.ty,
-                .val = incoming[ssa_p],
-                .len = if (pair) incoming[ssa_p + 1] else NONE,
-            };
-            ssa_p += if (pair) @as(u8, 2) else 1;
+            const param_val = incomingValue(tctx, p.ty, &incoming, &ssa_p);
             const first = lowerer.locals.items.len;
             try lowerer.bindPattern(p.pat_node, param_val, p.ty);
             if (!p.self_is_ref) try lowerer.trackBindings(first, true, .parameter);

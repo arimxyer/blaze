@@ -341,8 +341,8 @@ pub fn emitEqBody(self: *FnLowerer, lv: Val, rv: Val) anyerror!ValueId {
 
 // Publish before lowering fields so recursive Vec and Box edges emit calls.
 pub fn structuralHelper(self: *FnLowerer, op: StructuralOp, ty: TypeId) anyerror!FnId {
-    if (self.out.wave_parent) |parent| if (parent.structural_fns.get(.{ .op = op, .ty = ty })) |id| return id | root.LoweredModule.published;
-    if (self.out.structural_fns.get(.{ .op = op, .ty = ty })) |id| return id;
+    const key = root.LoweredModule.StructuralKey{ .op = .{ .structural = op }, .ty = ty };
+    if (self.out.structuralFn(key)) |id| return id;
     const name: []const u8 = switch (op) {
         .drop => "__blaze_drop",
         .clone => "__blaze_clone",
@@ -351,7 +351,7 @@ pub fn structuralHelper(self: *FnLowerer, op: StructuralOp, ty: TypeId) anyerror
     };
     const params: []const IrType = if (op == .drop) &.{.ptr} else &.{ .ptr, .ptr };
     const id = try appendRuntimeHelper(self.gpa, self.out, .{ .name = name }, @intCast(params.len), if (op == .eq) .u64 else .void);
-    try self.out.structural_fns.put(self.gpa, .{ .op = op, .ty = ty }, id);
+    try self.out.structural_fns.put(self.gpa, key, id);
     var child = try self.helperBody(id, ty, name, params);
     defer child.deinit();
     const b = &child.b;

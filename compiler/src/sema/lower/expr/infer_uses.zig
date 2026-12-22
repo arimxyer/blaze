@@ -13,6 +13,18 @@ const inferIntLitType = root.inferIntLitType;
 const resolveLowerTypeInAst = root.resolveLowerTypeInAst;
 const LocalHintKind = @import("hints.zig").LocalHintKind;
 
+// A typed slice parameter constrains the element stride before vec! allocates,
+// whether the argument borrows the vector directly or through a slice view.
+fn borrowedArgument(self: *FnLowerer, kind: LocalHintKind, node: NodeIndex) bool {
+    const a = self.ast();
+    const tag = a.nodes.items(.tag)[node];
+    const tok = a.nodes.items(.main_tok)[node];
+    if (tag == .expr_unary) return self.lexed().tokens.items(.tag)[tok] == .amp;
+    if (kind != .vector or tag != .expr_method_call or a.methodCallArgs(node).len != 0) return false;
+    const name = self.tokSlice(tok);
+    return std.mem.eql(u8, name, "as_slice") or std.mem.eql(u8, name, "as_mut_slice");
+}
+
 pub fn inferLocalUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: []const NodeIndex, closure_params: []const InferredBinding) Allocator.Error!?TypeId {
     return inferUses(self, var_sym, kind, stmts, closure_params, null);
 }
@@ -245,7 +257,7 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                             }
                         }
                         for (cargs, 0..) |arg, ai| {
-                            const borrowed = tags[arg] == .expr_unary and self.lexed().tokens.items(.tag)[a.nodes.items(.main_tok)[arg]] == .amp;
+                            const borrowed = borrowedArgument(self, kind, arg);
                             if (try self.argumentLocal(kind, if (borrowed) lhss[arg] else arg) != var_sym) continue;
                             if (!borrowed and segs.len == 1) {
                                 const sty = try self.tupleConstructorType(fn_nm, typeck.TY_ERROR);
@@ -256,6 +268,9 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                                 }
                             }
                             const resolved_item = try self.hintCallItem(segs);
+                            if (resolved_item == null and kind == .other and !borrowed and cargs.len == 1) {
+                                if (try @import("../call/memory.zig").utf8InputType(self, segs)) |ty| return ty;
+                            }
                             if (kind == .array or kind == .empty_array) {
                                 if (self.arrayArgumentHint(kind, resolved_item, fn_nm, ai, 0)) |hint| return hint;
                                 continue;
@@ -409,7 +424,7 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                     }
                 } else {
                     for (args, 1..) |arg, ai| {
-                        const borrowed = tags[arg] == .expr_unary and self.lexed().tokens.items(.tag)[a.nodes.items(.main_tok)[arg]] == .amp;
+                        const borrowed = borrowedArgument(self, kind, arg);
                         if (try self.argumentLocal(kind, if (borrowed) lhss[arg] else arg) != var_sym) continue;
                         const recv_ty = try self.hintReceiverType(recv, stmts, n) orelse typeck.TY_ERROR;
                         // Built-in Cell methods have no nominal method signature.

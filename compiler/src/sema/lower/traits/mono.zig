@@ -71,11 +71,12 @@ pub fn resolveFnSpec(
         }
     }
 
-    // From::from has no method generics. Its source may bind impl parameters
-    // absent from Self, which must also distinguish monomorphizations.
+    // Conversion and index arguments can bind impl parameters absent from
+    // Self. Apply those bindings before constructing the signature and ABI.
     const implementation = res.items.items(.impl_node)[item_id];
+    const method = ws.interner.get(res.items.items(.name)[item_id]);
     if (implementation != parser.null_node and gparams.len == 0 and
-        std.mem.eql(u8, ws.interner.get(res.items.items(.name)[item_id]), "from"))
+        (std.mem.eql(u8, method, "from") or std.mem.eql(u8, method, "index") or std.mem.eql(u8, method, "index_mut")))
     {
         const generics = try typeck.extractImplGenericParams(gpa, ws, fi, implementation);
         for (generics.syms[0..generics.len], 0..) |sym, i| {

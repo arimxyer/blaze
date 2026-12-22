@@ -127,6 +127,69 @@ pub fn scopedVariant(self: *FnLowerer, sym: SymId) ?ImportedVariant {
     return .{ .enum_ty = found.enum_ty, .vloc = found.vloc };
 }
 
+pub fn variantValueType(self: *FnLowerer, ty: TypeId, loc: typeck.EnumVariantLoc) !TypeId {
+    if (loc.is_struct) return error.UnsupportedConstruct;
+    if (!loc.is_tuple) return ty;
+    return self.tctx.internFnPtr(self.gpa, ty, loc.payload_tys);
+}
+
+fn variantValue(self: *FnLowerer, base: TypeId, variant: typeck.EnumVariantLoc, hint: TypeId) !Val {
+    const tc = self.tctx;
+    var ty = base;
+    var loc = variant;
+    if (hint < tc.types.len and tc.types.items(.tag)[hint] == .fn_ptr) {
+        const ret = tc.extra_types.items[tc.types.items(.a)[hint]];
+        const item = FnLowerer.receiverItem(tc, base);
+        if (item != root.NONE and tc.item_to_type.get(item) == base and self.instantiatedOwner(item, ret) != null) {
+            const eid = tc.types.items(.a)[base];
+            const sym = tc.enum_variants.items(.name)[tc.enums.items(.variant_start)[eid] + variant.index];
+            ty = ret;
+            loc = tc.lookupEnumVariant(ty, sym) orelse return error.UnsupportedConstruct;
+        }
+    }
+    const value_ty = try variantValueType(self, ty, loc);
+    if (!loc.is_tuple) return self.emitEnumVariant(ty, loc, &.{});
+    const id = try constructorFn(self, ty, loc);
+    return .{ .kind = .scalar, .ty = value_ty, .val = try self.b.fnPtr(id) };
+}
+
+// A tuple variant is an ordinary function pointer when it escapes a direct
+// call. Build its body once per concrete enum and variant, using the same ABI
+// as indirect calls (including packed arguments and a hidden return buffer).
+fn constructorFn(self: *FnLowerer, ty: TypeId, loc: typeck.EnumVariantLoc) !root.FnId {
+    const key = root.LoweredModule.StructuralKey{ .ty = ty, .op = .{ .constructor = loc.index } };
+    if (self.out.structuralFn(key)) |id| return id;
+    if (loc.payload_tys.len > root.max_params) return error.TooManyParams;
+    var spec = root.MonoFnSpec{
+        .kind = .runtime_helper,
+        .item_id = root.NONE,
+        .file_id = self.file_id,
+        .self_ty = ty,
+        .ret_ty = ty,
+        .param_len = @intCast(loc.payload_tys.len),
+    };
+    for (loc.payload_tys, 0..) |pt, i| {
+        if (FnLowerer.typeHasParam(self.tctx, pt)) return error.UnsupportedConstruct;
+        spec.params[i] = .{ .name = .empty, .ty = pt, .is_self = false, .self_is_ref = false };
+    }
+    const abi = try root.computeFnAbiFromSpec(self.tctx, root.NONE, root.NONE, &spec);
+    const params = root.buildParamIrTypes(self.tctx, &spec, abi);
+    const name = "__blaze_enum_constructor";
+    const id = try root.appendRuntimeHelper(self.gpa, self.out, .{ .name = name }, abi.physicalCount(), abi.ssa_ret_type);
+    var child = try self.helperBody(id, ty, name, params[0..abi.physicalCount()]);
+    defer child.deinit();
+    const incoming = try abi.incoming(&child.b);
+    child.b.switchToBlock(child.body_entry);
+    var args: [root.max_params]Val = undefined;
+    var next: u8 = @intFromBool(abi.has_sret);
+    for (loc.payload_tys, 0..) |pt, i| args[i] = @import("../core/body.zig").incomingValue(self.tctx, pt, &incoming, &next);
+    const dest = if (abi.has_sret) incoming[0] else null;
+    const result = try @import("variants.zig").emitEnumVariantInto(&child, ty, loc, args[0..spec.param_len], dest);
+    _ = try child.finishHelperBody(id, if (abi.has_sret) null else result.val);
+    try self.out.structural_fns.put(self.gpa, key, id);
+    return id;
+}
+
 fn targetConstant(self: *FnLowerer, name: []const u8) !?Val {
     const cfg = &self.ws.files.items(.ast)[self.file_id].cfg_env;
     const bytes = if (std.mem.eql(u8, name, "ARCH")) cfg.target_arch else if (std.mem.eql(u8, name, "OS")) cfg.target_os else return null;
@@ -298,7 +361,7 @@ pub fn lowerPathForAccess(self: *FnLowerer, path_node: NodeIndex, start_tok: u32
         }
         if (importedBound(self, sym) == .Unbounded) return self.emitBound(self.tctx.boundElem(hint_ty) orelse typeck.TY_ERROR, .Unbounded, null);
         if (scopedVariant(self, sym)) |found| {
-            return self.emitEnumVariant(found.enum_ty, found.vloc, &.{});
+            return variantValue(self, found.enum_ty, found.vloc, hint_ty);
         }
         if (self.localSubst().lookupBlockBuiltin(sym) orelse self.res.lookupBuiltinAlias(self.scope, sym)) |alias| {
             const ns_name = self.ws.interner.get(alias.namespace);
@@ -453,15 +516,18 @@ pub fn lowerPathForAccess(self: *FnLowerer, path_node: NodeIndex, start_tok: u32
                 }
             }
             if (self.tctx.lookupEnumVariant(self.self_ty, const_sym)) |variant|
-                return self.emitEnumVariant(self.self_ty, variant, &.{});
+                return variantValue(self, self.self_ty, variant, hint_ty);
         }
 
-        // Unit enum variant `EnumName::Variant` (e.g. `LineTerminatorImp::CRLF`)!
+        // A bare tuple variant denotes the constructor, not an empty payload.
         if (try self.scopedOwner(segs) orelse (if (segs.len == 2 and !self.explicitStdOwner(segs)) self.res.lookupType(owner_sym) else null)) |type_item| {
-            if (self.tctx.item_to_type.get(type_item)) |ety| {
+            const owner_end = segs.toks[segs.len - 1] - 1;
+            const explicit_args = owner_end > segs.toks[segs.len - 2] + 1;
+            const owner_ty = if (explicit_args) try self.resolveTypeSpan(segs.start, owner_end) else self.tctx.item_to_type.get(type_item);
+            if (owner_ty) |ety| {
                 if (ety < self.tctx.types.len and self.tctx.types.items(.tag)[ety] == .enum_ty) {
                     if (self.tctx.lookupEnumVariant(ety, const_sym)) |vloc| {
-                        return self.emitEnumVariant(ety, vloc, &.{});
+                        return variantValue(self, ety, vloc, hint_ty);
                     }
                 }
             }

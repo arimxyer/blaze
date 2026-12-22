@@ -183,7 +183,13 @@ pub fn needsLocalHint(self: *FnLowerer, node: NodeIndex) Allocator.Error!bool {
             }
             break :blk self.tokSlice(path.toks[path.len - 1]);
         },
-        .expr_paren => return self.needsLocalHint(a.nodes.items(.lhs)[node]),
+        .expr_paren, .expr_unsafe_block, .expr_const_block => return self.needsLocalHint(a.nodes.items(.lhs)[node]),
+        .expr_block => {
+            const stmts = a.extra_data.items[a.nodes.items(.lhs)[node]..a.nodes.items(.rhs)[node]];
+            if (stmts.len == 0) return false;
+            const last = stmts[stmts.len - 1];
+            return tags[last] == .stmt_expr and try self.needsLocalHint(a.nodes.items(.lhs)[last]);
+        },
         .expr_method_call => blk: {
             const method = self.tokSlice(a.nodes.items(.main_tok)[node]);
             if (a.method_turbofish.get(node) == null) {
@@ -199,7 +205,7 @@ pub fn needsLocalHint(self: *FnLowerer, node: NodeIndex) Allocator.Error!bool {
         },
         else => return false,
     };
-    for ([_][]const u8{ "from_fn", "collect", "try_into", "default", "new", "with_capacity", "unwrap", "unwrap_or_default", "expect", "parse" }) |candidate| {
+    for ([_][]const u8{ "from_fn", "from_raw_parts", "from_raw_parts_mut", "collect", "try_into", "default", "new", "with_capacity", "unwrap", "unwrap_or_default", "expect", "parse" }) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
     }
     return false;

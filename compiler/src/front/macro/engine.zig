@@ -50,6 +50,13 @@ pub const MacroEngine = struct {
         if (result == .none and pos != 0 and std.mem.indexOf(u8, data, "macro") != null) return .local;
         return result;
     }
+    // Sibling invocations can share scratch, but a nested invocation must
+    // keep its parent's tokens alive. Only active frames leave this list.
+    const Frame = struct {
+        arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+        next: ?*Frame = null,
+    };
+    spare: ?*Frame = null,
     arena: std.heap.ArenaAllocator,
     budget: Budget = undefined,
     defs: std.ArrayListUnmanaged(MacroDef) = .empty,
@@ -63,6 +70,10 @@ pub const MacroEngine = struct {
     }
 
     pub fn deinit(self: *MacroEngine) void {
+        while (self.spare) |frame| {
+            self.spare = frame.next;
+            frame.arena.deinit();
+        }
         self.arena.deinit();
         self.* = undefined;
     }
@@ -367,11 +378,20 @@ pub const MacroEngine = struct {
             .qualified => |call| call.def.name,
         };
         try self.budget.enter(opts.file_path, name, depth);
-        // The caller may itself be a bump arena. Use a reclaiming backing
-        // allocator so sibling invocations do not retain previous frames.
-        var frame = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-        defer frame.deinit();
-        self.budget.output = frame.allocator();
+        const frame = if (self.spare) |spare| blk: {
+            self.spare = spare.next;
+            break :blk spare;
+        } else blk: {
+            const fresh = try self.alloc().create(Frame);
+            fresh.* = .{};
+            break :blk fresh;
+        };
+        defer {
+            _ = frame.arena.reset(.{ .retain_with_limit = 128 * 1024 });
+            frame.next = self.spare;
+            self.spare = frame;
+        }
+        self.budget.output = frame.arena.allocator();
         defer self.budget.output = parent;
         const result = switch (target) {
             .qualified => |call| try self.expandRules(call.def, call.qualifier, args, cfg_env, opts, depth),

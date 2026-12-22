@@ -149,9 +149,7 @@ pub fn expand(
             return lexToMTokens(a, s, self.nextHygiene());
         },
         .include => {
-            const expanded = try self.expandStream(args, cfg_env, opts, depth + 1);
-            if (expanded.len >= 2 and expanded[1].tag == .bang) return error.UnknownMacro;
-            const path = try extractFirstStringArg(a, expanded);
+            const path = try includePath(self, a, args, cfg_env, opts, depth);
             const prefix = virtual_out_dir ++ "/";
             const base = opts.base_dir orelse "";
             const relative = if (std.mem.startsWith(u8, path, prefix))
@@ -190,7 +188,7 @@ pub fn expand(
         },
 
         .include_str, .include_bytes => {
-            const path = try extractFirstStringArg(a, args);
+            const path = try includePath(self, a, args, cfg_env, opts, depth);
             const content = for (opts.virtual_files) |vf| {
                 if (std.mem.eql(u8, vf.path, path)) break vf.content;
             } else readIncludedFile(a, opts, path) orelse return error.MissingVirtualFile;
@@ -337,12 +335,31 @@ fn quoteLiteral(a: Allocator, kind: enum { string, bytes }, raw: []const u8) All
 pub fn readIncludedFile(a: Allocator, opts: ExpandOptions, rel_path: []const u8) ?[]u8 {
     const io = opts.io orelse return null;
     const base_dir = opts.base_dir orelse ".";
-    const full = if (std.fs.path.isAbsolute(rel_path))
-        a.dupe(u8, rel_path) catch return null
+    const full = (if (std.fs.path.isAbsolute(rel_path))
+        a.dupe(u8, rel_path)
     else
-        std.fs.path.join(a, &.{ base_dir, rel_path }) catch return null;
-    // Absolute paths already ignore the directory handle in openat.
-    return std.Io.Dir.cwd().readFileAlloc(io, full, a, .limited(8 * 1024 * 1024)) catch null;
+        std.fs.path.join(a, &.{ base_dir, rel_path })) catch {
+        if (opts.observations) |obs| obs.skip();
+        return null;
+    };
+    const data = std.Io.Dir.cwd().readFileAlloc(io, full, a, .limited(8 * 1024 * 1024)) catch |err| {
+        if (opts.observations) |obs| {
+            if (err == error.FileNotFound) obs.file(io, full, null) else obs.skip();
+        }
+        return null;
+    };
+    if (opts.observations) |obs| obs.file(io, full, data);
+    return data;
+}
+
+// All three include forms take a single, fully expanded path. A string
+// nested inside a pending concat! or env! is not itself a file name.
+fn includePath(self: *MacroEngine, a: Allocator, args: []const MToken, cfg_env: *const CfgEnv, opts: ExpandOptions, depth: u32) ExpandError![]const u8 {
+    const tokens = if (args.len == 1) args else try self.expandStream(args, cfg_env, opts, depth + 1);
+    if (tokens.len >= 2 and tokens[1].tag == .bang) return error.UnknownMacro;
+    if ((tokens.len != 1 and !(tokens.len == 2 and tokens[1].tag == .comma)) or
+        (tokens[0].tag != .str_lit and tokens[0].tag != .raw_str_lit)) return error.InvalidLiteral;
+    return decodeStringToken(a, tokens[0]);
 }
 
 fn extractFirstStringArg(a: Allocator, args: []const MToken) ExpandError![]const u8 {

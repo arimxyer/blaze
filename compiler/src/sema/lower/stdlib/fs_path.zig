@@ -57,8 +57,8 @@ pub fn openOptionsMethod(self: *FnLowerer, options: Val, name: []const u8, arg: 
     const writable = try self.b.bitOr(write, append);
     const access = try self.b.select(.u64, read, try self.b.constU64(2), try self.b.constU64(1));
     var flags = try self.b.select(.u64, writable, access, zero);
-    // Darwin O_APPEND, O_TRUNC, O_CREAT and O_CREAT | O_EXCL.
-    inline for (.{ OpenField.append, OpenField.truncate, OpenField.create, OpenField.create_new }, .{ 0x8, 0x400, 0x200, 0xa00 }) |field, mask| {
+    const masks = runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env).flags();
+    inline for (.{ OpenField.append, OpenField.truncate, OpenField.create, OpenField.create_new }, .{ masks.append, masks.truncate, masks.create, masks.create | masks.exclusive }) |field, mask| {
         const enabled = if (field == .append) append else try self.b.load64(ptr, field.offset());
         flags = try self.b.bitOr(flags, try self.b.select(.u64, enabled, try self.b.constU64(mask), zero));
     }
@@ -301,8 +301,21 @@ pub fn fsMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const Nod
             if (std.mem.eql(u8, name, "len")) return Val{ .kind = .scalar, .ty = typeck.TY_U64, .val = try self.b.load64(metadata.val, 8) };
             if (std.meta.stringToEnum(runtime_helpers.MetadataTime, name)) |field| {
                 const time_ty = try self.tctx.internSystemTime(self.gpa);
+                const result_ty = try self.tctx.internResult(self.gpa, time_ty, try self.tctx.internIoError(self.gpa));
+                if (field == .created and runtime_helpers.FileAbi.forTarget(&self.ast().cfg_env) == .linux_x86_64) {
+                    // The metadata helper stores -1 ns when statx omits STATX_BTIME.
+                    const b = &self.b;
+                    const ns = try b.load64(metadata.val, @backingInt(field) + 8);
+                    const missing = try b.cmp(.cmp_lt, ns, try b.constU64(0));
+                    const sec = try b.load64(metadata.val, @backingInt(field));
+                    const slot = try self.emitEntryAlloca(self.tctx.layoutOf(result_ty).size, 8);
+                    try b.store64(slot, missing, 0);
+                    try b.store64(slot, try b.select(.u64, missing, try b.constU64(45), sec), 8); // ErrorKind::Unsupported
+                    try b.store64(slot, ns, 16);
+                    return Val{ .kind = .agg_ptr, .ty = result_ty, .val = slot };
+                }
                 const time = try self.emitLoadTyped(metadata.val, @backingInt(field), time_ty);
-                return try self.emitResultOk(time, try self.tctx.internResult(self.gpa, time_ty, try self.tctx.internIoError(self.gpa)));
+                return try self.emitResultOk(time, result_ty);
             }
         }
         if (tag == .dir_entry_ty) {

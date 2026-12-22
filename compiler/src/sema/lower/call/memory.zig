@@ -12,6 +12,15 @@ const lowerArgument = @import("construct.zig").lowerArgument;
 const inferChannelElement = @import("threads.zig").inferChannelElement;
 const typeHasUnknown = @import("inference.zig").typeHasUnknown;
 
+// Both a nested expression and a preceding let binding can need this
+// constraint to infer the pointee of a cast inside slice::from_raw_parts.
+pub fn utf8InputType(self: *FnLowerer, segs: FnLowerer.PathSegs) root.Allocator.Error!?typeck.TypeId {
+    if (segs.len < 2 or !std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "str")) return null;
+    const op = @import("registry.zig").operation(self.tokSlice(segs.toks[segs.len - 1]));
+    if (op != .from_utf8 and op != .from_utf8_unchecked and op != .from_utf8_unchecked_mut) return null;
+    return try self.tctx.internRef(self.gpa, typeck.TY_SLICE_U8, op == .from_utf8_unchecked_mut);
+}
+
 pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []const lexer.TokenTag, path_turbofish: ?[2]u32) anyerror!?Val {
     const a = site.a;
     const args = site.args;
@@ -295,14 +304,16 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []
     if (args.len == 1 and segs.len >= 2 and std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "str") and
         (utf8_mut or site.op == .from_utf8_unchecked))
     {
-        var bytes = try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
+        const input = (try utf8InputType(self, segs)).?;
+        var bytes = try self.coerceToByteSlice((try lowerArgument(self, args[0], input) orelse return try self.poisonVal()));
         if (self.tctx.sliceElemType(bytes.ty) != typeck.TY_U8) return error.UnsupportedConstruct;
         bytes.ty = try self.tctx.internRef(self.gpa, typeck.TY_STR, utf8_mut);
         return bytes;
     }
 
     if (site.op == .from_utf8 and args.len == 1) {
-        const bv = try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
+        const input = try utf8InputType(self, segs) orelse typeck.TY_ERROR;
+        const bv = try self.coerceToByteSlice((try lowerArgument(self, args[0], input) orelse return try self.poisonVal()));
         const detail = try self.b.call(try self.helper(.utf8_error), .u64, &.{ bv.val, bv.len });
         const is_valid = try self.b.cmp(.cmp_eq, detail, try self.b.constU64(std.math.maxInt(u64)));
         const err_ty = try self.tctx.internGenericParam(self.gpa, try self.ws.interner.intern(self.gpa, "Utf8Error"));

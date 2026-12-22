@@ -518,6 +518,13 @@ pub fn resolveTypeTokensUncached(
         if (qualifier.len == 0 or resolve.HostType.matches(qualifier, name)) return ctx.internHost(gpa, ws, kind);
     }
     if (atomicScalarType(name)) |inner| return ctx.internAtomic(gpa, inner);
+    if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "num")) {
+        if (TypeContext.nonZeroScalar(name)) |inner| return ctx.internNonZero(gpa, ws, inner);
+        if (std.mem.eql(u8, name, "NonZero") and gen_open != null) {
+            const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, gen_open.? + 1, args_end, subst);
+            if (ctx.isInt(inner)) return ctx.internNonZero(gpa, ws, inner);
+        }
+    }
     if (builtin_types.get(name)) |builtin| switch (builtin) {
         .PhantomData => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "marker")) return TY_VOID,
         .Error => if (std.mem.eql(u8, qualifier, "io")) return ctx.internIoError(gpa),
@@ -560,7 +567,6 @@ pub fn resolveTypeTokensUncached(
         .Metadata => return ctx.internMetadata(gpa),
         .FileType => return ctx.internFileType(gpa),
         .SystemTime => return ctx.internSystemTime(gpa),
-        .NonZeroUsize => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "num")) return ctx.internNonZeroUsize(gpa, ws),
         .ParseIntError => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "num")) return ctx.internGenericParam(gpa, try ws.interner.intern(gpa, name)),
         .Ipv6Addr => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "net")) return ctx.internIpv6Addr(gpa, ws),
         .Layout => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "alloc")) return ctx.internAllocLayout(gpa, ws),
@@ -835,7 +841,6 @@ const BuiltinType = enum {
     Metadata,
     FileType,
     SystemTime,
-    NonZeroUsize,
     ParseIntError,
     Ipv6Addr,
     Layout,
@@ -909,7 +914,6 @@ const builtin_types = std.StaticStringMap(BuiltinType).initComptime(.{
     .{ "Metadata", .Metadata },
     .{ "FileType", .FileType },
     .{ "SystemTime", .SystemTime },
-    .{ "NonZeroUsize", .NonZeroUsize },
     .{ "ParseIntError", .ParseIntError },
     .{ "ParseFloatError", .ParseIntError },
     .{ "Ipv6Addr", .Ipv6Addr },

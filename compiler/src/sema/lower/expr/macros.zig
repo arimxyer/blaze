@@ -75,6 +75,9 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
         if (std.mem.indexOfScalar(u8, key, 0) != null) return error.UnsupportedConstruct;
         const terminated = try self.gpa.dupeSentinel(u8, key, 0);
         defer self.gpa.free(terminated);
+        // An ambient compile-time value can be secret or process-local.
+        // Don't persist the resulting literal in a shared module.
+        if (self.ws.observations) |obs| obs.skip();
         return self.literalBytes(root.workspace.envVar(terminated.ptr) orelse "", try self.tctx.internRef(self.gpa, typeck.TY_STR, false));
     }
     if (eql(u8, name, "panic") or eql(u8, name, "unreachable") or eql(u8, name, "todo")) {

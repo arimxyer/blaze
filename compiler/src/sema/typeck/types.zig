@@ -173,6 +173,8 @@ pub const EnumVariantRow = struct {
     payload_start: u32,
     payload_len: u32,
     is_struct: bool = false,
+    // The payload length alone cannot distinguish `V()` from `V`.
+    is_tuple: bool = false,
 };
 
 pub fn unitEnumType(repr: parser.Repr) TypeId {
@@ -243,6 +245,7 @@ pub const EnumVariantLoc = struct {
     payload_tys: []const TypeId,
     field_names: []const SymId = &.{},
     is_struct: bool = false,
+    is_tuple: bool = false,
 };
 
 pub const TypeSubst = struct {

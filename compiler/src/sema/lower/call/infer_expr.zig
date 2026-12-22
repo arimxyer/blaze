@@ -25,6 +25,7 @@ const floatQueryType = FnLowerer.floatQueryType;
 const AtomicOrdering = FnLowerer.AtomicOrdering;
 const PointerMath = FnLowerer.PointerMath;
 const pathSegments = FnLowerer.pathSegments;
+const paths = @import("../expr/paths.zig");
 const inferIntLitType = root.inferIntLitType;
 const primitiveFromName = root.primitiveFromName;
 const resolveLowerType = root.resolveLowerType;
@@ -543,9 +544,11 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
                         self.res.blockType(fi, ctx.subst.block, owner) == null and
                         (imported_order != null or self.res.lookupType(owner) == null))
                         return typeck.TY_ATOMIC_ORDERING;
+                    const scope = substWithUses(ctx.subst, &ctx.use_aliases);
+                    const owner_ty = if (std.mem.eql(u8, owner_name, "Self")) ctx.self_ty else try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, fi, lhs, rhs - 2, &scope);
+                    if (self.tctx.lookupEnumVariant(owner_ty, nsym)) |loc| return paths.variantValueType(self, owner_ty, loc);
                     if (self.res.blockType(fi, ctx.subst.block, owner) orelse self.res.lookupType(owner)) |item| {
                         if (self.tctx.item_to_type.get(item)) |ty| {
-                            if (self.tctx.lookupEnumVariant(ty, nsym) != null) return ty;
                             if (self.lookupReceiverMethod(ty, owner, nsym)) |method| return inferredFunctionPointer(self, method, ty);
                         }
                     }
@@ -568,6 +571,9 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
                 if (scope.lookupBlockUse(nsym) orelse file_item orelse self.res.lookupFn(nsym)) |item| {
                     if (self.res.items.items(.kind)[item] == .fn_def)
                         return inferredFunctionPointer(self, item, typeck.TY_ERROR);
+                }
+                if (fi == self.file_id and ctx.closure == null) {
+                    if (paths.scopedVariant(self, nsym)) |found| return paths.variantValueType(self, found.enum_ty, found.vloc);
                 }
                 if (self.res.lookupConst(nsym)) |item| {
                     const file = self.res.items.items(.file_id)[item];

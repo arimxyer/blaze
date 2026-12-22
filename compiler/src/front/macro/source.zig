@@ -68,8 +68,13 @@ fn integrationLibrary(lib: *MacroEngine, toks: []const MToken, cfg: *const CfgEn
     return .{ .alias = alias, .package_name = m.package.name, .engine = lib };
 }
 
-fn qualified(self: *const MacroEngine, toks: []const MToken, i: usize, opts: ExpandOptions) ?Qualified {
+fn qualified(self: *const MacroEngine, toks: []const MToken, i: usize, opts: ExpandOptions) ExpandError!?Qualified {
     if (i > 0 and toks[i - 1].tag == .colon_colon) return null;
+    if (i + 2 < toks.len and toks[i + 1].tag == .bang and isOpenDelim(toks[i + 2].tag)) {
+        const binding = opts.imported_calls.get(toks[i].text.ptr) orelse return null;
+        const def = binding.def orelse return error.AmbiguousMacroImport;
+        return .{ .def = def.*, .qualifier = binding.qualifier, .open = i + 2 };
+    }
     // Do not treat the suffix of a longer module path as an absolute crate path.
     if (toks[i].tag == .colon_colon and i > 0) {
         const prev = toks[i - 1].tag;
@@ -115,6 +120,17 @@ fn localCall(toks: []const MToken, i: usize) ?usize {
     return null;
 }
 
+const CfgAttr = struct { pred: []const MToken, active: bool, end: usize };
+
+fn cfgAttr(toks: []const MToken, i: usize, env: *const CfgEnv) ExpandError!?CfgAttr {
+    if (toks[i].tag != .pound or i + 4 >= toks.len or toks[i + 1].tag != .l_bracket or
+        !std.mem.eql(u8, toks[i + 2].text, "cfg") or toks[i + 3].tag != .l_paren) return null;
+    const close = findMatchingDelim(toks, i + 1) orelse return error.NoMatchingRule;
+    const pred_close = findMatchingDelim(toks, i + 3) orelse return error.NoMatchingRule;
+    const pred = toks[i + 4 .. pred_close];
+    return .{ .pred = pred, .active = evalCfgMTokens(env, pred), .end = close + 1 };
+}
+
 /// Evaluates top-level `#[cfg(...)]` attributes on emitted items/blocks and drops
 /// disabled branches (so `cfg_if!` expansions leave only the active branch!).
 pub fn filterCfgItems(self: *MacroEngine, toks: []const MToken, cfg_env: *const CfgEnv) ExpandError![]const MToken {
@@ -133,15 +149,10 @@ pub fn filterCfgItems(self: *MacroEngine, toks: []const MToken, cfg_env: *const 
             i = (findMatchingDelim(toks, i + 3) orelse return error.NoMatchingRule) + 1;
             continue;
         }
-        if (toks[i].tag == .pound and i + 4 < toks.len and toks[i + 1].tag == .l_bracket and
-            std.mem.eql(u8, toks[i + 2].text, "cfg") and toks[i + 3].tag == .l_paren)
-        {
-            const attr_close = findMatchingDelim(toks, i + 1) orelse return error.NoMatchingRule;
-            const pred_close = findMatchingDelim(toks, i + 3) orelse return error.NoMatchingRule;
-            const active = evalCfgMTokens(cfg_env, toks[i + 4 .. pred_close]);
-            const start = if (active) i else beforeOuterAttributes(toks, pending, i);
+        if (try cfgAttr(toks, i, cfg_env)) |attr| {
+            const start = if (attr.active) i else beforeOuterAttributes(toks, pending, i);
             try out.appendSlice(a, toks[pending..start]);
-            i = if (active) attr_close + 1 else skipFollowingItem(toks, attr_close + 1);
+            i = if (attr.active) attr.end else skipFollowingItem(toks, attr.end);
             pending = i;
             continue;
         }
@@ -227,9 +238,12 @@ pub fn expandLexed(
         var cursor: usize = 0;
         var pos: usize = 0;
         while (pos < toks.len) {
-            if (toks[pos].tag == .kw_macro_rules and pos + 3 < toks.len and isOpenDelim(toks[pos + 3].tag)) {
+            // The parser keeps disabled items. Do not expand their calls.
+            if (try cfgAttr(toks, pos, cfg_env)) |attr| {
+                pos = if (attr.active) attr.end else skipFollowingItem(toks, attr.end);
+            } else if (toks[pos].tag == .kw_macro_rules and pos + 3 < toks.len and isOpenDelim(toks[pos + 3].tag)) {
                 pos = (findMatchingDelim(toks, pos + 3) orelse return error.NoMatchingRule) + 1;
-            } else if (qualified(&engine, toks, pos, opts)) |call| {
+            } else if (try qualified(&engine, toks, pos, opts)) |call| {
                 const close = findMatchingDelim(toks, call.open) orelse return error.NoMatchingRule;
                 if (close <= call.open or toks[close].tag != matchingClose(toks[call.open].tag)) return error.NoMatchingRule;
                 const repl = try engine.invoke(.{ .qualified = .{ .def = call.def, .qualifier = call.qualifier } }, toks[call.open + 1 .. close], cfg_env, opts, 0);
@@ -282,14 +296,10 @@ pub fn expandItems(engine: *MacroEngine, toks: []const MToken, cfg_env: *const C
             }
         }
         // Handle `#[cfg(...)]` attributes before `mod`/items/macro invocations.
-        if (toks[i].tag == .pound and i + 4 < toks.len and toks[i + 1].tag == .l_bracket and
-            std.mem.eql(u8, toks[i + 2].text, "cfg") and toks[i + 3].tag == .l_paren)
-        {
-            const attr_close = findMatchingDelim(toks, i + 1) orelse return error.NoMatchingRule;
-            const pred_close = findMatchingDelim(toks, i + 3) orelse return error.NoMatchingRule;
-            const pred = toks[i + 4 .. pred_close];
-            const active = evalCfgMTokens(cfg_env, pred);
-            const after_attr = attr_close + 1;
+        if (try cfgAttr(toks, i, cfg_env)) |attr| {
+            const pred = attr.pred;
+            const active = attr.active;
+            const after_attr = attr.end;
 
             if (!active and after_attr + 2 < toks.len and toks[after_attr].tag == .pound and
                 toks[after_attr + 1].tag == .l_bracket and std.mem.eql(u8, toks[after_attr + 2].text, "macro_use"))
@@ -389,7 +399,7 @@ pub fn expandItems(engine: *MacroEngine, toks: []const MToken, cfg_env: *const C
             i += 1;
             continue;
         }
-        if (opts.imports.len != 0) if (qualified(engine, toks, i, opts)) |call| {
+        if (opts.imports.len != 0) if (try qualified(engine, toks, i, opts)) |call| {
             const close = findMatchingDelim(toks, call.open) orelse return error.NoMatchingRule;
             if (toks[close].tag != matchingClose(toks[call.open].tag)) return error.NoMatchingRule;
             const repl = try engine.invoke(.{ .qualified = .{ .def = call.def, .qualifier = call.qualifier } }, toks[call.open + 1 .. close], cfg_env, opts, depth);

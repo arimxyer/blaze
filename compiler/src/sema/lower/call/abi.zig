@@ -30,9 +30,17 @@ pub fn externScalar(self: *FnLowerer, ty: TypeId, value: ValueId) !ValueId {
     return self.maskToWidth(try self.signExtendFromType(value, ty), ty);
 }
 
+pub const test_fork_enabled = @import("builtin").os.tag != .windows and std.options.enable_segfault_handler;
+
+pub fn testForkReporter() usize {
+    var action: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.SEGV, null, &action);
+    return @intFromPtr(action.handler.sigaction);
+}
+
 // The Debug JIT inherits Zig's crash reporter, which turns synchronous
 // faults into SIGABRT. Drop only that handler in the forked test process.
-fn forkTestProcess(reporter: usize) callconv(.c) c_int {
+pub fn forkTestProcess(reporter: usize) callconv(.c) c_int {
     const pid = std.c.fork();
     if (pid != 0) return pid;
     const posix = std.posix;
@@ -93,10 +101,8 @@ pub fn emitExternCall(self: *FnLowerer, item_id: resolve.ItemId, args: []const N
     var operands: []const ValueId = values[0..args.len];
     const address = if (runtime_helpers.NestedJit.supported and self.opts.test_panic_addr != 0 and args.len == 1 and std.mem.eql(u8, name, "pthread_jit_write_protect_np")) blk: {
         break :blk try self.b.constTyped(.ptr, @intFromPtr(&runtime_helpers.NestedJit.protect));
-    } else if (@import("builtin").os.tag != .windows and std.options.enable_segfault_handler and self.opts.test_panic_addr != 0 and args.len == 0 and ret == typeck.TY_I32 and std.mem.eql(u8, name, "fork")) blk: {
-        var action: std.posix.Sigaction = undefined;
-        std.posix.sigaction(.SEGV, null, &action);
-        values[0] = try self.b.constU64(@intFromPtr(action.handler.sigaction));
+    } else if (test_fork_enabled and self.opts.test_panic_addr != 0 and args.len == 0 and ret == typeck.TY_I32 and std.mem.eql(u8, name, "fork")) blk: {
+        values[0] = try self.b.constU64(testForkReporter());
         operands = values[0..1];
         break :blk try self.b.constTyped(.ptr, @intFromPtr(&forkTestProcess));
     } else blk: {

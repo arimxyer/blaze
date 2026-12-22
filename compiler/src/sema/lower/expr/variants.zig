@@ -11,11 +11,15 @@ const typeHasUnknown = FnLowerer.typeHasUnknown;
 pub fn zeroedSlot(self: *FnLowerer, ty: TypeId) !ValueId {
     const layout = self.tctx.layoutOf(ty);
     const slot = try self.emitEntryAlloca(@max(1, layout.size), layout.@"align");
+    try clearSlot(self, slot, layout.size);
+    return slot;
+}
+
+fn clearSlot(self: *FnLowerer, slot: ValueId, size: u32) !void {
     const zero = try self.b.constU64(0);
     var off: u32 = 0;
-    while (layout.size - off >= 8) : (off += 8) try self.b.store64(slot, zero, off);
-    while (off < layout.size) : (off += 1) try self.b.store8(slot, zero, off);
-    return slot;
+    while (size - off >= 8) : (off += 8) try self.b.store64(slot, zero, off);
+    while (off < size) : (off += 1) try self.b.store8(slot, zero, off);
 }
 
 pub const BoundTag = enum(u64) { Included, Excluded, Unbounded };
@@ -60,16 +64,26 @@ pub fn emitBound(self: *FnLowerer, elem: TypeId, tag: BoundTag, payload: ?Val) !
 }
 
 pub fn emitEnumSlot(self: *FnLowerer, enum_ty: TypeId, discr: u64) !ValueId {
-    const slot = try self.zeroedSlot(enum_ty);
+    return enumSlot(self, enum_ty, discr, null);
+}
+
+fn enumSlot(self: *FnLowerer, ty: TypeId, discr: u64, dest: ?ValueId) !ValueId {
+    const layout = self.tctx.layoutOf(ty);
+    const slot = dest orelse try self.emitEntryAlloca(layout.size, layout.@"align");
+    try clearSlot(self, slot, layout.size);
     try self.b.store64(slot, try self.b.constU64(discr), 0);
     return slot;
 }
 
 pub fn emitEnumVariant(self: *FnLowerer, enum_ty: TypeId, vloc: typeck.EnumVariantLoc, arg_vals: []const Val) !Val {
+    return emitEnumVariantInto(self, enum_ty, vloc, arg_vals, null);
+}
+
+pub fn emitEnumVariantInto(self: *FnLowerer, enum_ty: TypeId, vloc: typeck.EnumVariantLoc, arg_vals: []const Val, dest: ?ValueId) !Val {
     if (!self.tctx.enumHasPayload(enum_ty)) {
         return .{ .kind = .scalar, .ty = enum_ty, .val = try self.b.constU64(vloc.discr) };
     }
-    const slot = try self.emitEnumSlot(enum_ty, vloc.discr);
+    const slot = try enumSlot(self, enum_ty, vloc.discr, dest);
     var off: u32 = 8;
     for (arg_vals, 0..) |av, idx| {
         const pt = if (idx < vloc.payload_tys.len) vloc.payload_tys[idx] else av.ty;

@@ -442,14 +442,22 @@ pub fn armSelection() !void {
         \\    (&mut $e:expr) => { exclusive };
         \\}
         \\macro_rules! ty { ($t:ty $(; label: $name:ident)?) => { $t } }
+        \\macro_rules! project {
+        \\    ([$name:ident $v:vis] where $($t:ty $(: $bound:path)?),* $(,)? { $field:ident }) => { $($($bound)?)* $field };
+        \\}
     );
-    try testing.expectEqual(2, n);
+    try testing.expectEqual(3, n);
     const selected = try engine.expandInvocation(gpa, "choose", "&mut [1]", &.{}, .{});
     defer gpa.free(selected);
     try testing.expectEqualStrings("exclusive", selected);
     const ty = try engine.expandInvocation(gpa, "ty", "u8; label: abc", &.{}, .{});
     defer gpa.free(ty);
     try testing.expectEqualStrings("u8", ty);
+    for ([_][]const u8{ "[Item] where T: Send, { value }", "[Item pub(crate)] where T: Send { value }" }) |input| {
+        const projected = try engine.expandInvocation(gpa, "project", input, &.{}, .{});
+        defer gpa.free(projected);
+        try testing.expectEqualStrings("Send value", projected);
+    }
 }
 
 pub fn commentHints() !void {

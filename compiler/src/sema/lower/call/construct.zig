@@ -228,10 +228,10 @@ pub fn fromCandidates(self: *FnLowerer, ty: TypeId, symbol: SymId, trait: SymId,
     if (owner != NONE) {
         const entries = selection.overloads(self.res, .nominal, trait, self.res.nominalOwner(owner), name);
         if (entries.len != 0) return entries;
+        return selection.overloads(self.res, .symbol, trait, symbol.index(), name);
     }
-    // Synthetic std owners have no declaration in the source crate. The
-    // fully substituted impl head is checked before any candidate can win.
-    return selection.overloads(self.res, .symbol, trait, symbol.index(), name);
+    // Synthetic std types must not inherit nominal impls with the same leaf name.
+    return selection.overloads(self.res, .builtin, trait, symbol.index(), name);
 }
 
 fn vectorField(self: *FnLowerer, ty: TypeId, name: []const u8) !typeck.FieldLoc {

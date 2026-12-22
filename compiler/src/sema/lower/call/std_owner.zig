@@ -201,7 +201,7 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
                 const n = try emitCall(&self.b, .{ .indirect = try self.b.externAddr(sym) }, .u64, &.{try self.b.constU64(selector.?)});
                 break :blk try self.b.select(.u64, try self.b.cmp(.cmp_lt, n, one), one, n);
             } else one;
-            const ty = try self.tctx.internNonZeroUsize(self.gpa, self.ws);
+            const ty = try self.tctx.internNonZero(self.gpa, self.ws, typeck.TY_USIZE);
             const layout = self.tctx.layoutOf(ty);
             const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
             try self.b.store64(slot, count, 0);
@@ -211,20 +211,14 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
         if (args.len == 1 and std.mem.startsWith(u8, owner, "NonZero") and
             (site.op == .new or site.op == .new_unchecked))
         {
-            const suffix = owner["NonZero".len..];
-            const scalar_hint = if (suffix.len != 0) blk: {
-                if (suffix[0] != 'U' and suffix[0] != 'I') return null;
-                var buf: [5]u8 = undefined;
-                const name = std.ascii.lowerString(&buf, if (suffix.len <= buf.len) suffix else return null);
-                break :blk root.primitiveFromName(name) orelse return null;
-            } else if (explicit) try self.resolveTypeSpan(owner_tok + 3, arg_end) else typeck.TY_ERROR;
+            const scalar_hint = if (std.mem.eql(u8, owner, "NonZero"))
+                if (explicit) try self.resolveTypeSpan(owner_tok + 3, arg_end) else typeck.TY_ERROR
+            else
+                typeck.TypeContext.nonZeroScalar(owner) orelse return null;
             const value = try lowerArgument(self, args[0], scalar_hint) orelse return try self.poisonVal();
             const inner = if (scalar_hint == typeck.TY_ERROR) value.ty else scalar_hint;
             if (!self.tctx.isInt(inner)) return error.UnsupportedConstruct;
-            const ty = if (inner == typeck.TY_USIZE)
-                try self.tctx.internNonZeroUsize(self.gpa, self.ws)
-            else
-                try self.tctx.createAnonStruct(self.gpa, try self.ws.interner.intern(self.gpa, owner), &.{.empty}, &.{inner});
+            const ty = try self.tctx.internNonZero(self.gpa, self.ws, inner);
             const layout = self.tctx.layoutOf(ty);
             const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
             try self.emitStoreTyped(slot, 0, inner, value);

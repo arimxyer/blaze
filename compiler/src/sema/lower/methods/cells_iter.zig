@@ -486,25 +486,27 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
 }
 
 fn nonZeroField(self: *FnLowerer, ty: typeck.TypeId, name: []const u8) ?typeck.FieldLoc {
-    const leaf = if (std.mem.lastIndexOfScalar(u8, name, ':')) |i| name[i + 1 ..] else name;
-    if (!std.mem.startsWith(u8, leaf, "NonZero")) return null;
+    if (std.mem.eql(u8, name, "std::num::NonZero"))
+        return self.tctx.lookupStructFieldByIndex(ty, 0);
+    if (!std.mem.eql(u8, name, "NonZero") or !isCoreStruct(self, ty)) return null;
+    // Core stores T::NonZeroInner, a transparent niche wrapper. User types
+    // with the same spelling must still dispatch to their own get method.
     const field = self.tctx.lookupStructFieldByIndex(ty, 0) orelse return null;
-    if (self.tctx.lookupStructFieldByIndex(ty, 1) != null) return null;
+    const subst = self.tctx.nominalSubst(ty) orelse return null;
+    const primitive = if (subst.len == 1) subst.args[0] else field.ty;
+    if (!self.tctx.isInt(primitive) and primitive != typeck.TY_CHAR) return null;
+    if (field.ty != primitive and self.tctx.layoutOf(ty).size != self.tctx.layoutOf(primitive).size) return null;
+    return .{ .index = field.index, .offset = field.offset, .ty = primitive };
+}
 
-    // Core stores T::NonZeroInner, a transparent niche wrapper. get returns
-    // T, whereas the synthetic constructor already stores the primitive.
-    const suffix = leaf["NonZero".len..];
-    if (suffix.len == 0) {
-        const subst = self.tctx.nominalSubst(ty) orelse return null;
-        const primitive = if (subst.len == 1) subst.args[0] else field.ty;
-        if (!self.tctx.isInt(primitive) and primitive != typeck.TY_CHAR) return null;
-        if (field.ty != primitive and self.tctx.layoutOf(ty).size != self.tctx.layoutOf(primitive).size) return null;
-        return .{ .index = field.index, .offset = field.offset, .ty = primitive };
-    }
-    if (!self.tctx.isInt(field.ty)) return null;
-    const int_name = self.tctx.builtinOwner(field.ty) orelse return null;
-    if (suffix[0] != std.ascii.toUpper(int_name[0]) or !std.mem.eql(u8, suffix[1..], int_name[1..])) return null;
-    return field;
+fn isCoreStruct(self: *FnLowerer, ty: root.TypeId) bool {
+    const tc = self.tctx;
+    if (tc.types.items(.tag)[ty] != .struct_ty) return false;
+    const item = tc.structs.items(.item_id)[tc.types.items(.a)[ty]];
+    if (item >= self.res.items.len) return false;
+    const file = self.res.items.items(.file_id)[item];
+    const owner = self.ws.files.items(.crate_id)[file];
+    return owner < self.ws.crates.len and std.mem.eql(u8, self.ws.interner.get(self.ws.crates.items(.name)[owner]), "core");
 }
 
 // An imported NonZero<T> can lose its name during argument substitution.
@@ -546,12 +548,7 @@ fn nominalAtomic(self: *FnLowerer, ty: root.TypeId) !?root.TypeId {
     if (tc.types.items(.tag)[ty] != .struct_ty) return null;
     const index = tc.types.items(.a)[ty];
     const name = self.ws.interner.get(tc.structs.items(.name)[index]);
-    if (!std.mem.eql(u8, name, "Atomic")) return null;
-    const item = tc.structs.items(.item_id)[index];
-    if (item >= self.res.items.len) return null;
-    const file = self.res.items.items(.file_id)[item];
-    const owner = self.ws.files.items(.crate_id)[file];
-    if (owner >= self.ws.crates.len or !std.mem.eql(u8, self.ws.interner.get(self.ws.crates.items(.name)[owner]), "core")) return null;
+    if (!std.mem.eql(u8, name, "Atomic") or !isCoreStruct(self, ty)) return null;
     const subst = tc.structs.items(.subst)[index];
     if (subst.len != 1) return null;
     const inner = try tc.substituteType(self.gpa, subst.args[0], &self.subst);

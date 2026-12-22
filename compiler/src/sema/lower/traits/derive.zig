@@ -292,9 +292,9 @@ pub fn debugField(self: *FnLowerer, dest: Val, index: usize, name: SymId, base: 
 }
 
 // The resolver records the impl but arrays have no nominal owner for its members.
-pub fn registerArrays(gpa: Allocator, ws: *workspace.Workspace, res: *resolve.ResolveResult) !void {
+pub fn registerArrays(gpa: Allocator, ws: *workspace.Workspace, res: *resolve.ResolveResult, items: struct { allocator: Allocator, owned: bool = false }) !void {
     var cloned = false;
-    errdefer if (cloned) res.items.deinit(gpa);
+    errdefer if (cloned) res.items.deinit(items.allocator);
     for (res.trait_impls.items) |row| {
         if (row.self_type != .empty) continue;
         const fi = row.file_id;
@@ -304,11 +304,11 @@ pub fn registerArrays(gpa: Allocator, ws: *workspace.Workspace, res: *resolve.Re
         for (info.members) |member| {
             if (ast.nodes.items(.tag)[member] != .item_fn) continue;
             const name = resolve.tokText(ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi], ast.fnInfo(member).name_tok);
-            if (!cloned) {
-                res.items = try res.items.clone(gpa);
+            if (!items.owned and !cloned) {
+                res.items = try res.items.clone(items.allocator);
                 cloned = true;
             }
-            try res.items.append(gpa, .{ .kind = .method_def, .name = try ws.interner.intern(gpa, name), .scope = row.scope, .owner_type = .empty, .trait_name = row.trait_name, .file_id = fi, .ast_node = member, .impl_node = row.impl_node, .flags = .{ .resolved = true } });
+            try res.items.append(items.allocator, .{ .kind = .method_def, .name = try ws.interner.intern(gpa, name), .scope = row.scope, .owner_type = .empty, .trait_name = row.trait_name, .file_id = fi, .ast_node = member, .impl_node = row.impl_node, .flags = .{ .resolved = true } });
         }
     }
 }
