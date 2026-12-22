@@ -163,6 +163,39 @@ test "dev batch folds arithmetic without inlining" {
     try std.testing.expectEqualSlices(Op, &.{ .block, .call, .ret }, m.functions.items[1].insts.items(.op));
 }
 
+test "job counts agree on batches large enough to dispatch" {
+    const a = std.testing.allocator;
+    var modules: [2]Module = .{ .{}, .{} };
+    defer for (&modules) |*m| m.deinit(a);
+    var stats: [2]opt.OptStats = undefined;
+    for (&modules, &stats, [_]u32{ 1, 4 }) |*m, *out, jobs| {
+        // One leaf and 16 callers, so both cleanup and inlining exceed the serial cutoff.
+        for (0..17) |i| {
+            var b = try ssa.SsaBuilder.init(a, "jobs", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            var value = try b.param(0);
+            if (i == 0) {
+                value = try b.add(value, try b.constU64(1));
+            } else for (0..80) |_| {
+                value = try b.call(0, .u64, &.{value});
+            }
+            try b.ret(value);
+            _ = try m.addFunction(a, try b.finish());
+        }
+        out.* = try optimizeModuleWithOptions(a, m, .{ .jobs = jobs });
+        try validateModule(a, m);
+    }
+    try std.testing.expectEqual(stats[0], stats[1]);
+    for (modules[0].functions.items, modules[1].functions.items) |*x, *y| {
+        try std.testing.expectEqualSlices(Op, x.insts.items(.op), y.insts.items(.op));
+        try std.testing.expectEqualSlices(u32, x.insts.items(.lhs), y.insts.items(.lhs));
+        try std.testing.expectEqualSlices(u32, x.insts.items(.rhs), y.insts.items(.rhs));
+        try std.testing.expectEqualSlices(u32, x.insts.items(.aux), y.insts.items(.aux));
+        try std.testing.expectEqual(0, std.mem.countScalar(Op, x.insts.items(.op), .call));
+    }
+}
+
 test "large release prepass forwards packed four-byte prefix beyond 128 stores" {
     const a = std.testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "large", &.{}, .u64);

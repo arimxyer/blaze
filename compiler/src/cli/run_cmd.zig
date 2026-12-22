@@ -30,7 +30,12 @@ const parseDepSpec = @import("target.zig").parseDepSpec;
 const Input = @import("target.zig").Input;
 const frontendFailed = @import("check_cmd.zig").frontendFailed;
 const checkDiagnostics = @import("check_cmd.zig").checkDiagnostics;
-const TestEnv = @import("test_env.zig").TestEnv;
+const native = @import("test_env.zig");
+const TestEnv = native.TestEnv;
+const test_module = @import("../store/test_module.zig");
+const FunctionCache = @import("../sema/function_cache.zig").Cache;
+const Session = @import("test_session.zig").Session;
+const test_select = @import("test_select.zig");
 
 // Workspace loading currently returns only an error tag for a failed
 // expansion. A leading compile_error! is unconditional. Don't attribute
@@ -98,12 +103,16 @@ pub fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype,
 }
 
 pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []const Bytes, stdout: anytype, test_mode: bool, cache_dir: ?Io.Dir) !u8 {
+    return executeOnce(gpa, io, environ, args, stdout, test_mode, cache_dir, null);
+}
+
+fn executeOnce(gpa: Allocator, io: Io, environ: std.process.Environ, args: []const Bytes, stdout: anytype, test_mode: bool, cache_dir: ?Io.Dir, session: ?*Session) anyerror!u8 {
     var filters: std.ArrayList(Bytes) = .empty;
     defer filters.deinit(gpa);
     var exact = false;
     var list = false;
     var harness = false;
-    var selection: enum { normal, ignored, all } = .normal;
+    var selection: test_select.Mode = .normal;
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     var guest: []const []const u8 = &.{};
@@ -113,6 +122,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     var lazy_slots = false;
     var release_mode = false;
     var incremental = false;
+    var watch = false;
     var no_cache = false;
     var inc_path: ?Bytes = null;
     var sfi_fast = false;
@@ -121,6 +131,8 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     var include_tests = test_mode;
     var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
     defer deps.deinit(gpa);
+    var native_paths: std.ArrayListUnmanaged(Bytes) = .empty;
+    defer native_paths.deinit(gpa);
 
     var i: usize = 0;
     var patches = try @import("check_cmd.zig").PatchOptions.init(environ);
@@ -166,10 +178,22 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
                 } else try filters.append(gpa, arg);
                 continue;
             }
+            if (eq(arg, "--native-lib") or std.mem.startsWith(u8, arg, "--native-lib=")) {
+                const lib = if (eq(arg, "--native-lib")) try nextValue(args, &i) else arg["--native-lib=".len..];
+                if (lib.len == 0 or std.mem.findScalar(u8, lib, 0) != null)
+                    return diagnose("expected a shared library path for --native-lib", .{});
+                try native_paths.append(gpa, lib);
+                continue;
+            }
             if (try positiveOption("--timeout-ms", args, &i)) |n| {
                 timeout_ms = @min(n, 5000);
                 continue;
             }
+        }
+        if (test_mode and eq(arg, "--watch")) {
+            watch = true;
+            incremental = true;
+            continue;
         }
         if (test_mode and eq(arg, "--inc")) {
             incremental = true;
@@ -236,6 +260,18 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
             target.positional = arg;
         }
     }
+    if (watch) {
+        if (comptime !Session.supported) return diagnose("--watch requires Linux x86-64", .{});
+        if (list or no_cache or target.refresh or patches.all or patches.len != 0 or target.reporting() or sfi_fast)
+            return diagnose("--watch requires incremental tests without listing, refresh, patches or diagnostic overrides", .{});
+        const root = target.positional orelse ".";
+        if (target.pkg != null or target.bin != null or (session == null and !try workspace.pathExists(io, root)))
+            return diagnose("--watch expects a local source file or directory path", .{});
+        const live = session orelse return Session.run(gpa, io, environ, args, stdout, cache_dir, executeOnce);
+        if ((cache_dir == null and workspace.lookupEnv(environ, "HOME") == null and workspace.lookupEnv(environ, "BLAZE_STORE_DIR") == null) or std.c.getenv("BLAZE_BACKTRACE") != null)
+            return diagnose("--watch requires the compiler store and standard incremental execution", .{});
+        try live.arm(scratch.allocator(), io, root, deps.items, native_paths.items);
+    }
     const input = try Input.select(target, scratch.allocator(), io, environ, !test_mode);
     const path = input.path;
     // Listing and running must select the same package features. Binary
@@ -264,7 +300,16 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     if (lazy_slots and !jit.Lazy.supported_host) return diagnose("--lazy requires Apple Silicon macOS", .{});
     if (lazy_slots and (release_mode or sfi_fast)) return diagnose("--lazy conflicts with --release and --sfi-fast", .{});
     const unified = common.cfg.unified() and (test_mode or show_stats or common.cfg.explicit_format != null or common.cfg.report_html != null);
-    const load: workspace.LoadOptions = .{
+    const inc = incremental and !no_cache;
+    if (inc and !wire.incremental_supported) return diagnose("--inc requires Linux x86-64 or Apple Silicon macOS", .{});
+    const cache_tests = inc and !list and builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
+    var inputs = @import("../front/macro/mod.zig").Observations{ .arena = tmp };
+    var load: workspace.LoadOptions = .{
+        .observations = if (cache_tests) &inputs else null,
+        .transforms = if (session) |s| &s.transforms else null,
+        .import_cache = if (session) |s| &s.imports else null,
+        // Native dependency declarations and build-script cfgs must match the JIT host.
+        .target = wire.host_target,
         .deps = deps.items,
         .jobs = jobs,
         .compute_content_hashes = false,
@@ -272,7 +317,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         .environ = environ,
         .resolve_cargo_lock = true,
     };
-    const dir = if (!patches.all and patches.len == 0 and !test_mode and !trace_exit and !sfi_fast and !target.refresh and input.id == null and !target.reporting()) blk: {
+    const dir = if (!patches.all and patches.len == 0 and (!test_mode or cache_tests) and !trace_exit and !sfi_fast and !target.refresh and input.id == null and !target.reporting()) blk: {
         if (cache_dir) |d| break :blk d;
         if (workspace.lookupEnv(load.environ, "BLAZE_STORE_DIR")) |root| break :blk try images.openStoreDir(io, root);
         if (builtin.is_test) break :blk null;
@@ -280,13 +325,75 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         break :blk try images.openDir(io, home);
     } else null;
     defer if (dir) |d| if (cache_dir == null) d.close(io);
+    var view = ExecutionReport{ .a = tmp, .subject = path, .files = 0, .parse_ms = 0, .incremental = inc, .quiet = input.quiet };
+    defer view.cases.deinit(gpa);
+    const run = IncrementalRun{
+        .gpa = gpa,
+        .io = io,
+        .session = session,
+        .environ = environ,
+        .cache = inc_path,
+        .timeout_ms = timeout_ms,
+        .argc = argc,
+        .argv_ptr = @intFromPtr(argv.ptr),
+        .native_paths = native_paths.items,
+        .show_stats = show_stats,
+        .unified = unified,
+    };
+    // Signatures and SSA may borrow this mapping until lowering finishes.
+    var previous: ?artifact_cache.Hit = null;
+    defer if (previous) |*hit| hit.deinit();
+    var local_tables: artifact_cache.Probe.Tables = .{};
+    defer local_tables.deinit();
+    const tables = if (session) |s| &s.tables else &local_tables;
+    var dependency_key: ?[32]u8 = null;
+    // Selection changes the set of roots lowered into the module. Runtime
+    // inputs (argv, libraries, watchdog and verdict file) are rebound below.
+    const test_probe = if (cache_tests and dir != null) blk: {
+        var mode: std.ArrayList(u8) = .empty;
+        try mode.appendSlice(tmp, "test-ssa-v1/" ++ wire.host_target);
+        try mode.appendSlice(tmp, &.{ @intFromBool(exact), @backingInt(selection), @intFromBool(release_mode) });
+        for (filters.items) |pattern| {
+            try mode.appendSlice(tmp, std.mem.asBytes(&pattern.len));
+            try mode.appendSlice(tmp, pattern);
+        }
+        var p = try artifact_cache.Probe.init(.{ .a = gpa, .io = io, .dir = dir.? }, tmp, path, "test", mode.items, load);
+        if (p.directory != null and load.heapsEnabled()) p.dependency_key = &dependency_key;
+        if (session) |s| {
+            p.watch = &s.watch;
+            p.live = &s.artifacts;
+        }
+        switch (try p.lookupTests(tables)) {
+            .exact => |found| {
+                var hit = found;
+                defer hit.deinit();
+                var snapshot = try test_module.decode(tmp, hit.bytes);
+                view.frontend_hit = true;
+                view.files = snapshot.files;
+                for (snapshot.ignored) |name| try view.ignore(gpa, stdout, name, unified);
+                view.lookup_ms = elapsedMs(t0, Io.Clock.Timestamp.now(io, .boot));
+                return run.executeTests(stdout, &snapshot, &view, .{ t0, t0, t0, t0, t0 });
+            },
+            .compile => |prior| {
+                previous = prior;
+                if (tables.dependencies) |hit| {
+                    load.dependency_plan = hit.bytes();
+                    if (session) |s| {
+                        load.resident = &s.resident;
+                        load.resident_key = dependency_key;
+                    }
+                }
+            },
+        }
+        break :blk p;
+    } else null;
     // Probe binds the source inventory and compiler identity. A lazy snapshot
     // is valid only for the release tier and has a separate compilation policy.
     // Optimize native test bodies before starting their execution timers.
     // Keep test cfg, assertions and panic handling independent of optimization.
     const tier: u8 = @intFromBool(test_mode or release_mode or lazy_slots);
-    const probe = if (dir) |d| try artifact_cache.Probe.init(
-        .{ .a = gpa, .io = io, .dir = d },
+    const probe = if (!test_mode and dir != null) try artifact_cache.Probe.init(
+        .{ .a = gpa, .io = io, .dir = dir.? },
         tmp,
         path,
         "jit",
@@ -320,9 +427,15 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         if (!unified) if (counts) |line| try stdout.print("blaze run: {s}\n", .{line});
         return @truncate(result);
     };
+    const parse_start = if (test_probe != null) Io.Clock.Timestamp.now(io, .boot) else t0;
+    if (test_probe != null) view.lookup_ms = elapsedMs(t0, parse_start);
+    // All decoded tables and subsequent mutations share one arena. A
+    // partially decoded snapshot must never require a partial deinit.
+    const front = if (tables.declarations != null) tmp else gpa;
     var load_input = input;
     load_input.json_errors = false;
-    var ws = @import("check_cmd.zig").loadPatched(load_input, gpa, io, load, patches.policy(), null) catch |err| {
+    var ws = @import("check_cmd.zig").loadPatched(load_input, front, io, load, patches.policy(), null) catch |err| {
+        if (session) |s| try s.observe(&inputs, null);
         const diag: typeck.Diagnostic = if (err == error.CompileError)
             try expansionFailure(tmp, io, path, test_env.pending)
         else
@@ -334,63 +447,73 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         if (err == error.CompileError) return diagnose("{s}: {s}: {s}", .{ diag.file, diag.kind, diag.message });
         return err;
     };
-    defer ws.deinit(gpa);
+    defer ws.deinit(front);
+    if (session) |s| try s.observe(&inputs, &ws);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
-    const parse_ms = input.parseMs(t0, t1);
-    var view = ExecutionReport{ .a = scratch.allocator(), .subject = path, .files = ws.files.len, .parse_ms = parse_ms, .incremental = incremental and !no_cache, .quiet = input.quiet };
-    defer view.cases.deinit(gpa);
+    const parse_ms = input.parseMs(parse_start, t1);
+    view.files = ws.files.len;
+    view.parse_ms = parse_ms;
+    view.member_hits = ws.member_hits;
+    view.dependency_hits = ws.dependency_hits;
+    view.import_hits = ws.import_hits;
+    view.macro_hits = ws.macro_hits;
+    view.resident_hits = ws.resident_hits;
+    view.transform_hits = ws.transform_hits;
     if (!list and !input.quiet and input.id == null and (show_stats or common.cfg.format == .tty or common.cfg.explicit_format != null or (test_mode and unified))) {
         const h = try input.hint(view.a, ws.files.len, parse_ms);
         if (unified) view.hint = h else try legacyHint(io, h);
     }
 
-    var res = try resolve.resolveWorkspace(gpa, &ws);
-    defer res.deinit(gpa);
-    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
-    defer tctx.deinit(gpa);
+    var functions = FunctionCache{
+        .a = tmp,
+        .previous = if (previous) |hit| hit.bytes else &.{},
+        .loader_symbols = ws.interner.count(),
+        .session = if (session) |s| &s.semantics else null,
+    };
+    if (test_probe != null and !inputs.incomplete.load(.monotonic)) view.functions = &functions;
+    const restored = if (view.functions != null and tables.declarations != null) try functions.restoreDeclarations(&ws, tables.declarations.?) else null;
+    // The retained rows index the previous table.
+    if (session) |s| if (!functions.semantic_hit) s.forgetSelection();
+    // Session views share immutable tables. Their writable columns and
+    // filtered test list belong to this invocation's scratch arena.
+    const borrowed = session != null and restored != null;
+    var res = if (restored) |snapshot| snapshot.res else try resolve.resolveWorkspace(front, &ws);
+    defer if (!borrowed) res.deinit(front);
+    var tctx = if (restored) |snapshot| snapshot.ctx else if (view.functions) |cache|
+        try typeck.checkIncremental(front, &ws, &res, cache)
+    else
+        try typeck.checkWorkspace(front, &ws, &res);
+    defer if (!borrowed) tctx.deinit(front);
+    if (restored != null) try typeck.checkRestored(front, &ws, &res, &tctx, &functions);
     if (try frontendFailed(scratch.allocator(), io, path, &ws, &res, &tctx, unified, target.json_errors, false)) return 1;
     const t2 = Io.Clock.Timestamp.now(io, .boot);
 
     // A file target owns crate zero. Its Cargo dependencies provide symbols,
     // but their private test suites are not part of this invocation.
     if (test_mode) {
-        var kept: usize = 0;
-        for (res.test_items.items) |entry| {
-            const file = res.items.items(.file_id)[entry.item_id];
-            const name = entry.qualified_name;
-            const matched = for (filters.items) |pattern| {
-                const hit = if (exact)
-                    eq(name, pattern)
-                else if (std.mem.endsWith(u8, pattern, "$"))
-                    std.mem.endsWith(u8, name, pattern[0 .. pattern.len - 1])
-                else
-                    std.mem.indexOf(u8, name, pattern) != null;
-                if (hit) break true;
-            } else filters.items.len == 0;
-            const owner = ws.files.items(.crate_id)[file];
-            const root = ws.crates.items(.root_file)[owner];
-            const dependency = owner != 0 and (workspace.isSource(path) or (root != workspace.NONE and std.fs.path.isAbsolute(ws.interner.get(ws.files.items(.path)[root]))));
-            if (dependency or !matched or (selection == .ignored and !entry.ignored)) {
-                gpa.free(entry.qualified_name);
-                continue;
-            }
-            res.test_items.items[kept] = entry;
-            if (selection != .normal) res.test_items.items[kept].ignored = false;
-            kept += 1;
-        }
-        res.test_items.items.len = kept;
+        const selector: test_select.Selector = .{ .filters = filters.items, .exact = exact, .mode = selection, .stored = input.id != null };
+        const retained = if (session) |s| s.selected else null;
+        const selected = retained orelse blk: {
+            if (!borrowed) break :blk try selector.rows(tmp, &ws, &res);
+            const fresh = try selector.rows(std.heap.smp_allocator, &ws, &res);
+            session.?.selected = fresh;
+            break :blk fresh;
+        };
+        selector.keep(&res.test_items, selected, if (borrowed) null else front);
         if (list) {
             for (res.test_items.items) |entry| try stdout.print("{s}: test\n", .{entry.qualified_name});
-            if (!input.quiet) try stdout.print("{d} tests, 0 benchmarks\n", .{kept});
+            if (!input.quiet) try stdout.print("{d} tests, 0 benchmarks\n", .{selected.len});
             return 0;
         }
-        if (kept == 0) {
+        if (selected.len == 0) {
             const end = Io.Clock.Timestamp.now(io, .boot);
             return testReport(io, &view, stdout, show_stats, parse_ms, 0, 0, 0, 0, .{ t0, t1, t2, end, end, end, end, end });
         }
         try test_env.discover(gpa, &ws, &res, deps.items, release_mode);
+        if (test_env.outputs.items.len != 0) view.functions = null;
     }
     const opts: lower.LowerOptions = .{
+        .function_cache = view.functions,
         .jobs = jobs,
         .mode = .native,
         .emit_macho_entry = false,
@@ -403,13 +526,13 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     };
     const demand = !lazy_slots and probe == null and jit.Lazy.supported_host and !trace_exit and !release_mode and !test_mode and !sfi_fast;
     var state: demand_jit.Demand = .{ .ws = &ws, .res = res, .tc = &tctx, .opts = opts };
-    defer state.deinit(gpa);
-    var lowered = (if (demand) state.start(gpa) else if (test_mode) lowerTests(gpa, &ws, &res, &tctx, opts) else lower.lowerWorkspace(gpa, &ws, &res, &tctx, opts)) catch |err| {
+    defer state.deinit(front);
+    var lowered = (if (demand) state.start(front) else if (test_mode) lowerTests(front, &ws, &res, &tctx, opts) else lower.lowerWorkspace(front, &ws, &res, &tctx, opts)) catch |err| {
         if (err == error.NoMain) return diagnose("no `fn main` found in {s}", .{path});
         if (target.json_errors and err != error.OutOfMemory) return 1;
         return err;
     };
-    defer lowered.deinit(gpa);
+    defer lowered.deinit(front);
     if (lowered.diagnostics.items.len != 0) {
         if (test_mode and show_stats and !target.json_errors and !unified) {
             const end = Io.Clock.Timestamp.now(io, .boot);
@@ -424,11 +547,14 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     const t3 = Io.Clock.Timestamp.now(io, .boot);
 
     var ignored: usize = 0;
+    var ignored_names: std.ArrayList(Bytes) = .empty;
     if (test_mode) {
-        try wire.useProcessTestArgs(gpa, &lowered, &tctx);
+        try wire.useProcessTestArgs(front, &lowered, &tctx);
+        native.specializeRuntime(&lowered);
         for (res.test_items.items) |entry| {
             if (!entry.ignored) continue;
-            if (unified) try view.cases.append(gpa, .{ .name = entry.qualified_name, .status = .ignored, .duration_ms = 0 }) else try stdout.print("test {s} ... ignored\n", .{entry.qualified_name});
+            try view.ignore(gpa, stdout, entry.qualified_name, unified);
+            if (inc) try ignored_names.append(tmp, entry.qualified_name);
             ignored += 1;
         }
         if (lowered.test_fns.items.len == 0) {
@@ -439,41 +565,65 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     // The ABI table is keyed by the original function IDs.
     const original_abi = if (!test_mode and lowered.main_fn != null) lowered.fn_abis.items[lowered.main_fn.?] else null;
     if (!demand and !lazy_slots) {
-        try pruneRun(gpa, &lowered, test_mode);
-        if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
-        _ = try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
+        try pruneRun(front, &lowered, test_mode);
+        if (builtin.mode == .debug) try opt.validateModule(front, &lowered.module);
+        _ = try opt.optimizeModuleWithOptions(front, &lowered.module, .{
             .level = if (tier == 1) .release else .dev,
             .hot_cold_layout = true,
             .jobs = jobs,
         });
-        if (tier == 1) try pruneRun(gpa, &lowered, test_mode);
-        if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
+        if (tier == 1) try pruneRun(front, &lowered, test_mode);
+        if (builtin.mode == .debug) try opt.validateModule(front, &lowered.module);
     }
     const t4 = Io.Clock.Timestamp.now(io, .boot);
 
+    const names = try tmp.alloc(Bytes, ws.native_links.items.len);
+    for (ws.native_links.items, names) |sym, *name| name.* = ws.interner.get(sym);
+    if (inc) {
+        var snapshot = test_module.Snapshot{
+            .module = lowered.module,
+            .tests = lowered.test_fns.items,
+            .ignored = ignored_names.items,
+            .native_links = names,
+            .files = ws.files.len,
+        };
+        // Integration binaries have invocation-local paths and must be
+        // discovered and built again, even if every source file matches.
+        if (test_probe) |p| if (test_env.outputs.items.len == 0 and !inputs.incomplete.load(.monotonic)) {
+            const data = test_module.encode(tmp, &snapshot) catch |err| switch (err) {
+                error.UnrelocatableAddress => null,
+                else => return err,
+            };
+            if (data) |bytes| {
+                const records = if (view.functions) |cache| try cache.encode() else null;
+                const recorded = try p.recordTests(&ws, bytes, records, functions.snapshot);
+                if (session) |s| {
+                    if (recorded and ws.dependency_hits != 0 and std.meta.eql(load.resident_key, dependency_key))
+                        s.resident.commit();
+                }
+            }
+        };
+        view.publish_ms = elapsedMs(t4, Io.Clock.Timestamp.now(io, .boot));
+        return run.executeTests(stdout, &snapshot, &view, .{ t0, t1, t2, t3, t4 });
+    }
     const previous_module = jit.current_module;
     jit.current_module = &lowered.module;
     defer jit.current_module = previous_module;
-    if (incremental and !no_cache) {
-        const alloc = scratch.allocator();
-        const cache_path = inc_path orelse try std.fs.path.join(alloc, &.{ try valid_store.resolveCacheDir(alloc, environ), "inc_exec.bxec" });
-        const stats = try wire.runIncrementalTestsWithCases(gpa, io, stdout, &lowered.module, lowered.test_fns.items, cache_path, timeout_ms, @intFromPtr(&jit.blazeTestPanicUnwind), &ignored, !unified, if (unified) &view.cases else null, argc, @intFromPtr(argv.ptr));
-        view.hits = stats.cache_hits;
-        view.executed = stats.executed_tests;
-        const end = Io.Clock.Timestamp.now(io, .boot);
-        if (!unified) try stdout.print("blaze test: cache_hits={d} ran={d}\n", .{ stats.cache_hits, stats.executed_tests });
-        if (show_stats and !unified) try stdout.print("blaze test: lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} incremental_ms={d:.3} total_ms={d:.3} code_words={d} impure_forced={d} suite_ns={d}\n", .{ parse_ms, elapsedMs(t1, t2), elapsedMs(t2, t3), elapsedMs(t3, t4), elapsedMs(t4, end), elapsedMs(t0, end), stats.code_words, stats.impure_forced, stats.elapsed_ns });
-        return testReport(io, &view, stdout, false, parse_ms, stats.passed, stats.failed, ignored, stats.code_words, .{ t0, t1, t2, t3, t4, t4, t4, end });
-    }
+    // Never execute library constructors for --list or an empty test selection.
+    var links = if (test_mode) try run.openLibraries(tmp, names) else jit.JitArena.NativeLinks{};
+    defer links.close();
     if (sfi_fast) {
         const id = lowered.main_fn orelse return diagnose("no `fn main` found in {s}", .{path});
         const result = try wire.runSfiFast(gpa, io, stdout, &lowered.module, id, show_stats and !unified);
         if (unified) try view.run(io, result, null, .{ t0, t1, t2, t3, t4, t4, t4, Io.Clock.Timestamp.now(io, .boot) });
         return result;
     }
+    const x86_tests = builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux and test_mode;
+    var x86_code = if (x86_tests) try @import("../codegen/x86_64.zig").compileModule(gpa, &lowered.module, .native) else null;
+    defer if (x86_code) |*code| code.deinit(gpa);
     var lazy: jit.Lazy = undefined;
     var engine: demand_jit.LazyJitEngine = undefined;
-    var compiled = if (lazy_slots) aarch64.CompiledModule{} else if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, .native);
+    var compiled = if (lazy_slots or x86_tests) aarch64.CompiledModule{} else if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, .native);
     defer if (demand) lazy.deinit();
     if (demand) state.attach(&lazy, &lowered);
     defer compiled.deinit(gpa);
@@ -486,7 +636,15 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         jit.current_module = &engine.module;
         break :blk &engine.arena;
     } else blk: {
-        loaded = if (demand) try lazy.load(gpa, &compiled) else try jit.JitArena.load(gpa, &compiled);
+        loaded = (if (x86_code) |*code|
+            links.load(gpa, code)
+        else if (demand)
+            lazy.load(gpa, &compiled)
+        else
+            links.load(gpa, &compiled)) catch |err| {
+            if (!test_mode) if (links.missing) |symbol| return diagnose("unresolved native symbol '{s}'", .{symbol});
+            return native.linkError(&links, err);
+        };
         break :blk &loaded;
     };
     defer if (lazy_slots) engine.deinit() else arena.deinit();
@@ -497,9 +655,18 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     std.mem.writeInt(u64, arena.globals[8..16], @intFromPtr(argv.ptr), .little);
 
     if (test_mode) {
+        const words = if (x86_code) |*code| std.math.divCeil(u32, code.code_len, 4) catch unreachable else compiled.code_words;
+        // Loading copied the image, globals and entry offsets. Do not keep
+        // the emission buffers and relocation tables live across test forks.
+        if (x86_code) |*code| {
+            code.deinit(gpa);
+            x86_code = null;
+        }
         var passed: usize = 0;
         var failed: usize = 0;
-        for (lowered.test_fns.items) |entry| {
+        var runner: native.TestRunner = .{ .arena = arena, .timeout_ms = timeout_ms };
+        defer runner.deinit();
+        for (lowered.test_fns.items, 1..) |entry, following| {
             if (entry.ignored) {
                 ignored += 1;
                 if (unified) try view.cases.append(gpa, .{ .name = entry.name, .status = .ignored, .duration_ms = 0 }) else try stdout.print("test {s} ... ignored\n", .{entry.name});
@@ -507,7 +674,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
             }
             if (climb_progress) try Io.File.stderr().writeStreamingAll(io, @import("../climb/mod.zig").test_start);
             const start = Io.Clock.Timestamp.now(io, .boot);
-            const outcome = try runTest(arena, entry, timeout_ms);
+            const outcome = try runner.run(entry.fn_id, entry.should_panic, following < lowered.test_fns.items.len);
             const ok = outcome == .pass;
             // Climb can hit its crate deadline before the buffered suite report.
             // Publish each completed failure while its test name is available.
@@ -533,7 +700,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
             if (ok) passed += 1 else failed += 1;
             if (!unified) try stdout.print("test {s} ... {s}\n", .{ entry.name, if (ok) "ok" else "FAILED" });
         }
-        return testReport(io, &view, stdout, show_stats, parse_ms, passed, failed, ignored, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6, Io.Clock.Timestamp.now(io, .boot) });
+        return testReport(io, &view, stdout, show_stats, parse_ms, passed, failed, ignored, words, .{ t0, t1, t2, t3, t4, t5, t6, Io.Clock.Timestamp.now(io, .boot) });
     }
 
     const main_id = lowered.main_fn orelse {
@@ -594,11 +761,73 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     return @truncate(result);
 }
 
+const IncrementalRun = struct {
+    gpa: Allocator,
+    io: Io,
+    environ: std.process.Environ,
+    cache: ?Bytes,
+    timeout_ms: u32,
+    argc: usize,
+    argv_ptr: usize,
+    native_paths: []const Bytes,
+    session: ?*Session = null,
+    show_stats: bool,
+    unified: bool,
+
+    fn openLibraries(self: IncrementalRun, tmp: Allocator, names: []const Bytes) !jit.JitArena.NativeLinks {
+        // Session.arm already covers explicit paths, even on compile errors.
+        const watch = if (self.session) |s| &s.watch else null;
+        var links = try native.nativeLibraries(tmp, self.io, self.environ, names, self.native_paths, watch);
+        errdefer links.close();
+        for (self.native_paths) |_| {
+            _ = links.openNext() catch |err| return native.linkError(&links, err);
+        }
+        return links;
+    }
+
+    fn executeTests(self: IncrementalRun, stdout: anytype, snapshot: *test_module.Snapshot, view: *ExecutionReport, t: [5]Io.Clock.Timestamp) !u8 {
+        const previous = jit.current_module;
+        jit.current_module = &snapshot.module;
+        defer jit.current_module = previous;
+        var links = try self.openLibraries(view.a, snapshot.native_links);
+        defer links.close();
+        const cache_path = self.cache orelse try std.fs.path.join(view.a, &.{ try valid_store.resolveCacheDir(view.a, self.environ), "inc_exec.bxec" });
+        var ignored = snapshot.ignored.len;
+        const stats = wire.runIncrementalTests(self.gpa, self.io, stdout, &snapshot.module, snapshot.tests, cache_path, &ignored, .{
+            .timeout_ms = self.timeout_ms,
+            .emit_lines = !self.unified,
+            .cases = if (self.unified) &view.cases else null,
+            .argc = self.argc,
+            .argv_ptr = self.argv_ptr,
+            .links = &links,
+        }) catch |err| switch (err) {
+            error.IntegrityMismatch => return diagnose("invalid incremental test cache '{s}'; use --no-cache to run without it", .{cache_path}),
+            else => return err,
+        };
+        view.hits = stats.cache_hits;
+        view.executed = stats.executed_tests;
+        const end = Io.Clock.Timestamp.now(self.io, .boot);
+        if (!self.unified) try stdout.print("blaze test: cache_hits={d} ran={d}\n", .{ stats.cache_hits, stats.executed_tests });
+        if (self.show_stats and !self.unified) {
+            const execution_ms = view.incrementalMs(t[0], t[1], t[4], end) - view.lookup_ms - view.publish_ms;
+            try stdout.print("blaze test: lookup_ms={d:.3} publish_ms={d:.3} execute_ms={d:.3}\n", .{ view.lookup_ms, view.publish_ms, execution_ms });
+        }
+        if (self.show_stats and !self.unified) if (view.functions) |cache| {
+            try stdout.print("blaze test: member_hits={d} dependency_hits={d} import_hits={d}\n", .{ view.member_hits, view.dependency_hits, view.import_hits });
+            if (self.session != null) try stdout.print("blaze test: resident_hits={d} transform_hits={d} fingerprint_hits={d} semantic_hit={d} language_hits={d} macro_hits={d}\n", .{ view.resident_hits, view.transform_hits, cache.fingerprint_hits, @intFromBool(cache.semantic_hit), cache.language_hits, view.macro_hits });
+            try stdout.print("blaze test: resolution_hits={d} declaration_hits={d}\n", .{ cache.resolution_hits, cache.declaration_hits });
+            try stdout.print("blaze test: signature_hits={d} check_hits={d} checked={d} lower_hits={d} lowered={d}\n", .{ cache.signature_hits, cache.check_hits, cache.checked, cache.lower_hits, cache.lowered });
+        };
+        if (self.show_stats and !self.unified) try stdout.print("blaze test: preparse_hits={d} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} incremental_ms={d:.3} total_ms={d:.3} code_words={d} impure_forced={d} suite_ns={d}\n", .{ @intFromBool(view.frontend_hit), view.parse_ms, elapsedMs(t[1], t[2]), elapsedMs(t[2], t[3]), elapsedMs(t[3], t[4]), view.incrementalMs(t[0], t[1], t[4], end), elapsedMs(t[0], end), stats.code_words, stats.impure_forced, stats.elapsed_ns });
+        return testReport(self.io, view, stdout, false, view.parse_ms, stats.passed, stats.failed, ignored, stats.code_words, t ++ [3]Io.Clock.Timestamp{ t[4], t[4], end });
+    }
+};
+
 fn testReport(io: Io, view: *ExecutionReport, stdout: anytype, show_stats: bool, parse_ms: f64, passed: usize, failed: usize, ignored: usize, code_words: usize, t: [8]Io.Clock.Timestamp) !u8 {
     const total = elapsedMs(t[0], t[7]);
-    if (!view.incremental and !view.quiet and total > 50.0) {
+    if (wire.incremental_supported and !view.incremental and !view.quiet and total > 50.0 and passed != 0) {
         view.extra_hint = .{
-            .text = try std.fmt.allocPrint(view.a, "Save ~{d:.0} ms/run {s} run `blaze explain inc-test` or add `--inc`", .{ total, if (common.cfg.format == .plain) "--" else "—" }),
+            .text = "Use `--inc` to reuse compiled tests and passing results without external inputs.",
             .command = "blaze explain inc-test",
         };
     }
@@ -624,13 +853,32 @@ const ExecutionReport = struct {
     files: usize,
     parse_ms: f64,
     incremental: bool,
+    frontend_hit: bool = false,
+    member_hits: usize = 0,
+    dependency_hits: usize = 0,
+    import_hits: usize = 0,
+    macro_hits: usize = 0,
+    resident_hits: usize = 0,
+    transform_hits: usize = 0,
+    functions: ?*FunctionCache = null,
     quiet: bool = false,
     hits: usize = 0,
     executed: usize = 0,
+    lookup_ms: f64 = 0,
+    publish_ms: f64 = 0,
     lazy_stats: ?Bytes = null,
     cases: std.ArrayList(report.TestCase) = .empty,
     hint: ?report.Hint = null,
     extra_hint: ?report.Hint = null,
+
+    fn ignore(self: *ExecutionReport, gpa: Allocator, stdout: anytype, name: Bytes, unified: bool) !void {
+        if (unified) try self.cases.append(gpa, .{ .name = name, .status = .ignored, .duration_ms = 0 }) else try stdout.print("test {s} ... ignored\n", .{name});
+    }
+
+    fn incrementalMs(self: *const ExecutionReport, start: Io.Clock.Timestamp, loaded: Io.Clock.Timestamp, optimized: Io.Clock.Timestamp, end: Io.Clock.Timestamp) f64 {
+        if (self.frontend_hit) return elapsedMs(start, end);
+        return elapsedMs(start, loaded) - self.parse_ms + elapsedMs(optimized, end);
+    }
 
     fn run(self: *const ExecutionReport, io: Io, result: u64, words: ?usize, t: [8]Io.Clock.Timestamp) !void {
         try self.emit(io, .{ .header = .{ .command = "run", .subject = self.subject, .summary = if (self.lazy_stats) |stats| try std.fmt.allocPrint(self.a, "Program returned {d} {s}", .{ result, stats }) else try std.fmt.allocPrint(self.a, "Program returned {d}", .{result}), .status = if (@as(u8, @truncate(result)) == 0) .ok else .err, .total_ms = elapsedMs(t[0], t[7]) } }, words, t);
@@ -639,16 +887,16 @@ const ExecutionReport = struct {
     fn emit(self: *const ExecutionReport, io: Io, base: report.Report, words: ?usize, t: [8]Io.Clock.Timestamp) !void {
         var rep = base;
         const phases = [_]report.PhaseBar{
-            .{ .name = "lex", .kind = .lex, .duration_ms = self.parse_ms },
-            .{ .name = "sema", .kind = .sema, .duration_ms = elapsedMs(t[1], t[2]) },
-            .{ .name = "lower", .kind = .lower, .duration_ms = elapsedMs(t[2], t[3]) },
-            .{ .name = "opt", .kind = .opt, .duration_ms = elapsedMs(t[3], t[4]) },
-            .{ .name = if (self.incremental) "inc" else "cg", .kind = if (self.incremental) .cache else .codegen, .duration_ms = elapsedMs(t[4], if (self.incremental) t[7] else t[5]) },
+            .{ .name = "lex", .kind = .lex, .duration_ms = self.parse_ms, .cached = self.frontend_hit },
+            .{ .name = "sema", .kind = .sema, .duration_ms = if (self.frontend_hit) 0 else elapsedMs(t[1], t[2]), .cached = self.frontend_hit },
+            .{ .name = "lower", .kind = .lower, .duration_ms = if (self.frontend_hit) 0 else elapsedMs(t[2], t[3]), .cached = self.frontend_hit },
+            .{ .name = "opt", .kind = .opt, .duration_ms = if (self.frontend_hit) 0 else elapsedMs(t[3], t[4]), .cached = self.frontend_hit },
+            .{ .name = if (self.incremental) "inc" else "cg", .kind = if (self.incremental) .cache else .codegen, .duration_ms = if (self.incremental) self.incrementalMs(t[0], t[1], t[4], t[7]) else elapsedMs(t[4], t[5]) },
             .{ .name = "jit", .kind = .jit, .duration_ms = elapsedMs(t[5], t[6]) },
             .{ .name = "exec", .kind = .exec, .duration_ms = elapsedMs(t[6], t[7]) },
         };
         rep.phases = if (self.incremental) phases[0..5] else &phases;
-        var metrics: [4]report.MetricChip = undefined;
+        var metrics: [18]report.MetricChip = undefined;
         var count: usize = 0;
         metrics[count] = .{ .label = "Files", .value = try std.fmt.allocPrint(self.a, "{d}", .{self.files}) };
         count += 1;
@@ -661,6 +909,29 @@ const ExecutionReport = struct {
             count += 1;
             metrics[count] = .{ .label = "Executed", .value = try std.fmt.allocPrint(self.a, "{d}", .{self.executed}) };
             count += 1;
+            if (self.functions) |cache| {
+                metrics[count] = .{ .label = "Signature Hits", .value = try std.fmt.allocPrint(self.a, "{d}", .{cache.signature_hits}) };
+                metrics[count + 1] = .{ .label = "Body Check Hits", .value = try std.fmt.allocPrint(self.a, "{d}", .{cache.check_hits}) };
+                metrics[count + 2] = .{ .label = "Lowering Hits", .value = try std.fmt.allocPrint(self.a, "{d}", .{cache.lower_hits}) };
+                metrics[count + 3] = .{ .label = "Resolved Items Reused", .value = try std.fmt.allocPrint(self.a, "{d}", .{cache.resolution_hits}) };
+                metrics[count + 4] = .{ .label = "Type Declarations Reused", .value = try std.fmt.allocPrint(self.a, "{d}", .{cache.declaration_hits}) };
+                metrics[count + 5] = .{ .label = "Member Files Reused", .value = try std.fmt.allocPrint(self.a, "{d}", .{self.member_hits}) };
+                metrics[count + 6] = .{ .label = "Dependency Crates Reused", .value = try std.fmt.allocPrint(self.a, "{d}", .{self.dependency_hits}) };
+                metrics[count + 7] = .{ .label = "Imported Expansions Reused", .value = try std.fmt.allocPrint(self.a, "{d}", .{self.import_hits}) };
+                count += 8;
+                if (self.resident_hits != 0) {
+                    metrics[count] = .{ .label = "Resident Dependency Files", .value = try std.fmt.allocPrint(self.a, "{d}", .{self.resident_hits}) };
+                    count += 1;
+                }
+                if (cache.session != null) {
+                    metrics[count] = .{ .label = "Source Transform Hits", .value = try std.fmt.allocPrint(self.a, "{d}", .{self.transform_hits}) };
+                    metrics[count + 1] = .{ .label = "File Fingerprint Hits", .value = try std.fmt.allocPrint(self.a, "{d}", .{cache.fingerprint_hits}) };
+                    metrics[count + 2] = .{ .label = "Resident Semantic Tables", .value = if (cache.semantic_hit) "1" else "0" };
+                    metrics[count + 3] = .{ .label = "Language Check Hits", .value = try std.fmt.allocPrint(self.a, "{d}", .{cache.language_hits}) };
+                    metrics[count + 4] = .{ .label = "Member Macro Passes Reused", .value = try std.fmt.allocPrint(self.a, "{d}", .{self.macro_hits}) };
+                    count += 5;
+                }
+            }
         }
         rep.metrics = metrics[0..count];
         var hints: [2]report.Hint = undefined;
@@ -764,33 +1035,57 @@ fn invoke(a: Allocator, arena: *jit.JitArena, image: images.Image, engine: ?*con
     }
 }
 
-const TestExit = enum(u8) { invocation_failed = 101, timeout, pass, fail };
+test "incremental CLI invalidates a computed include outside the source tree" {
+    if (builtin.os.tag != .linux or !wire.incremental_supported) return error.SkipZigTest;
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try dir.dir.createDirPath(t.io, "pkg");
+    try dir.dir.writeFile(t.io, .{ .sub_path = "pkg/lib.rs", .data =
+        \\macro_rules! read { ($file:literal) => { include_bytes!(concat!("../", $file)) }; }
+        \\#[test] fn content() { assert_eq!(read!("data.txt")[0], b'a'); }
+    });
+    const path = try dir.dir.realPathFileAlloc(t.io, "pkg", a);
+    const cache = try std.fs.path.join(a, &.{ path, "tests.bxec" });
+    for ([_][]const u8{ "abc", "abc", "xyz", "xyz" }, 0..) |data, i| {
+        try dir.dir.writeFile(t.io, .{ .sub_path = "data.txt", .data = data });
+        var out = Io.Writer.Allocating.init(a);
+        const status = try execute(t.allocator, t.io, .empty, &.{ path, "--inc-cache", cache, "--stats" }, &out.writer, true, dir.dir);
+        try t.expectEqual(@as(u8, @intFromBool(i >= 2)), status);
+        try t.expectEqual(i % 2 == 1, std.mem.find(u8, out.written(), "preparse_hits=1") != null);
+        if (i >= 2) try t.expect(std.mem.find(u8, out.written(), "content ... FAILED") != null);
+    }
+}
 
-// A native fault must not take down the harness or count as an expected
-// panic. The child inherits the compiled image, argv and descriptors. Its
-// timer can only interrupt the JIT thread, never a parked compiler worker.
-fn runTest(arena: *const jit.JitArena, entry: lower.LoweredTest, timeout_ms: u32) !report.TestStatus {
-    if (comptime builtin.cpu.arch != .aarch64 or (!builtin.os.tag.isDarwin() and builtin.os.tag != .linux))
-        return error.UnsupportedPlatform;
-    const pid = std.c.fork();
-    if (pid < 0) return error.ForkFailed;
-    if (pid == 0) {
-        const outcome = arena.callTestWithTimeout(entry.fn_id, timeout_ms) catch std.c._exit(@backingInt(TestExit.invocation_failed));
-        if (outcome == .timed_out) std.c._exit(@backingInt(TestExit.timeout));
-        const ok = if (entry.should_panic) outcome == .panicked else outcome == .passed;
-        std.c._exit(@backingInt(if (ok) TestExit.pass else TestExit.fail));
+test "incremental CLI rechecks a changed helper without rerunning unrelated assertions" {
+    if (!wire.incremental_supported) return error.SkipZigTest;
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try dir.dir.realPathFileAlloc(t.io, ".", a);
+    const cache = try std.fs.path.join(a, &.{ path, "tests.bxec" });
+    const source = try std.fs.path.join(a, &.{ path, "probe.rs" });
+    const tests =
+        \\#[test] fn depends() { assert_eq!(word(), "one"); }
+        \\#[test] fn independent() { let s = String::from("ok"); assert_eq!(s.as_str(), "ok"); }
+    ;
+    for ([_]bool{ false, false, true, true }, 0..) |changed, i| {
+        const contents = if (changed) "fn word() -> &'static str { \"two\" }\n" ++ tests else "fn word() -> &'static str { \"one\" }\n" ++ tests;
+        try dir.dir.writeFile(t.io, .{ .sub_path = "probe.rs", .data = contents });
+        var out = Io.Writer.Allocating.init(a);
+        const status = try execute(t.allocator, t.io, .empty, &.{ source, "--inc-cache", cache, "--stats" }, &out.writer, true, dir.dir);
+        if (builtin.os.tag == .linux) try t.expectEqual(i % 2 == 1, std.mem.find(u8, out.written(), "preparse_hits=1") != null);
+        try t.expectEqual(@as(u8, @intFromBool(changed)), status);
+        const expected = if (changed) "cache_hits=1 ran=1" else if (i == 0) "cache_hits=0 ran=2" else "cache_hits=2 ran=0";
+        try t.expect(std.mem.find(u8, out.written(), expected) != null);
+        if (changed) try t.expect(std.mem.find(u8, out.written(), "depends ... FAILED") != null);
     }
-    var status: c_int = 0;
-    while (std.c.waitpid(pid, &status, 0) < 0) {
-        if (std.c.errno(-1) != .INTR) return error.WaitFailed;
-    }
-    if (status & 0x7f != 0) return .fail;
-    return switch (status >> 8) {
-        @backingInt(TestExit.invocation_failed) => error.TestInvocationFailed,
-        @backingInt(TestExit.timeout) => .timeout,
-        @backingInt(TestExit.pass) => .pass,
-        else => .fail,
-    };
 }
 
 test "tier0.run lazy restores Tier-1 closure before parsing without sharing the eager key" {
@@ -811,5 +1106,219 @@ test "tier0.run lazy restores Tier-1 closure before parsing without sharing the 
         const stats = out.written()[before..];
         try t.expectEqual(i == 1, std.mem.find(u8, stats, "preparse_hits=1") != null);
         if (i == 1) try t.expect(std.mem.find(u8, stats, "lazy_compiled=0/") != null);
+    }
+}
+
+test "incremental CLI rebinds cached calls after the first body changes its callees" {
+    if (builtin.os.tag != .linux or !wire.incremental_supported) return error.SkipZigTest;
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try dir.dir.realPathFileAlloc(t.io, ".", a);
+    const source = try std.fs.path.join(a, &.{ path, "root.rs" });
+    const cache = try std.fs.path.join(a, &.{ path, "verdicts.bxec" });
+    const tail =
+        \\#[test] fn stable() { assert_eq!(right(), 42); }
+        \\fn left() -> i32 { 10 }
+    ;
+    for ([_][]const u8{
+        "#[test] fn first() { assert_eq!(left(), 10); }\n" ++ tail ++ "\nfn right() -> i32 { 42 }",
+        "#[test] fn first() { assert_eq!(right() + left(), 52); }\n" ++ tail ++ "\nfn right() -> i32 { 42 }",
+        "#[test] fn first() { assert_eq!(right() + left(), 52); }\n" ++ tail ++ "\nfn right() -> i32 { 41 }",
+    }, 0..) |src, i| {
+        try dir.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data = src });
+        var out = Io.Writer.Allocating.init(a);
+        const status = try execute(t.allocator, t.io, .empty, &.{ source, "--inc-cache", cache, "--stats" }, &out.writer, true, dir.dir);
+        try t.expectEqual(@as(u8, @intFromBool(i == 2)), status);
+        if (i == 0) continue;
+        try t.expect(std.mem.find(u8, out.written(), "resolution_hits=0") == null);
+        try t.expect(std.mem.find(u8, out.written(), "signature_hits=4 ") != null);
+        try t.expect(std.mem.find(u8, out.written(), "check_hits=3 checked=1") != null);
+        try t.expect(std.mem.find(u8, out.written(), "lower_hits=3 lowered=1") != null);
+        if (i == 2) try t.expect(std.mem.find(u8, out.written(), "2 failed") != null);
+    }
+}
+
+test "incremental CLI reuses shifted declarations but rebinds changed imports and layouts" {
+    if (builtin.os.tag != .linux or !wire.incremental_supported) return error.SkipZigTest;
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try dir.dir.realPathFileAlloc(t.io, ".", a);
+    const source = try std.fs.path.join(a, &.{ path, "names.rs" });
+    const cache = try std.fs.path.join(a, &.{ path, "names.bxec" });
+    const modules =
+        \\mod a { pub fn answer() -> i32 { 10 } }
+        \\mod b { pub fn answer() -> i32 { 11 } }
+        \\#[test] fn imported() { assert_eq!(answer(), 10); }
+        \\#[test] fn layout() { assert_eq!(std::mem::size_of::<Word>(), 4); }
+    ;
+    const first = "fn before() -> i32 { 1 }\n";
+    const edited = "fn before() -> i32 { let x = 4; x + 3 }\n";
+    const initial = "use a::answer; type Word = u32;\n";
+    for ([_]Bytes{
+        first ++ initial ++ modules,
+        edited ++ initial ++ modules,
+        edited ++ "use b::answer; type Word = u32;\n" ++ modules,
+        edited ++ "use b::answer; type Word = u64;\n" ++ modules,
+    }, 0..) |src, i| {
+        try dir.dir.writeFile(t.io, .{ .sub_path = "names.rs", .data = src });
+        var out = Io.Writer.Allocating.init(a);
+        const status = try execute(t.allocator, t.io, .empty, &.{ source, "--inc-cache", cache, "--stats" }, &out.writer, true, dir.dir);
+        try t.expectEqual(@as(u8, @intFromBool(i >= 2)), status);
+        const stats = out.written();
+        try t.expectEqual(i == 1, std.mem.find(u8, stats, "declaration_hits=1") != null);
+        if (i >= 2) try t.expect(std.mem.find(u8, stats, "resolution_hits=0") != null);
+        if (i == 2) try t.expect(std.mem.find(u8, stats, "1 failed") != null);
+        if (i == 3) try t.expect(std.mem.find(u8, stats, "2 failed") != null);
+    }
+}
+
+test "watch keeps test filtering local and rebinds later nodes and changed layouts" {
+    if (!Session.supported) return error.SkipZigTest;
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try dir.dir.realPathFileAlloc(t.io, ".", a);
+    const source = try std.fs.path.join(a, &.{ path, "live.rs" });
+    const cache = try std.fs.path.join(a, &.{ path, "live.bxec" });
+    var session = try Session.init(t.allocator);
+    defer session.deinit();
+    const tests =
+        \\#[test] fn excluded() { assert_eq!(0, 1); }
+        \\#[test] fn selected() { assert_eq!(value(), std::mem::size_of::<Word>()); }
+    ;
+    const initial = "type Word = u32; fn value() -> usize { ";
+    for ([_]Bytes{
+        initial ++ "4 }",
+        initial ++ "5 }",
+        initial ++ "6 }",
+        initial ++ "let n = 3; n + 1 }",
+        initial ++ "let n = 4; n + 1 }",
+        "type Word = u64; fn value() -> usize { 4 }",
+        "type Word = u64; fn value() -> usize { 8 }",
+    }, 0..) |body, i| {
+        try dir.dir.writeFile(t.io, .{ .sub_path = "live.rs", .data = try std.mem.concat(a, u8, &.{ body, tests }) });
+        var out = Io.Writer.Allocating.init(a);
+        const status = try executeOnce(t.allocator, t.io, .empty, &.{ source, "--watch", "--inc-cache", cache, "--filter", "selected", "--stats" }, &out.writer, true, dir.dir, &session);
+        const pass = i == 0 or i == 3 or i == 6;
+        try t.expectEqual(@as(u8, @intFromBool(!pass)), status);
+        try t.expect(std.mem.find(u8, out.written(), if (pass) "1 passed; 0 failed" else "0 passed; 1 failed") != null);
+        try t.expectEqual(i == 2 or i == 4, std.mem.find(u8, out.written(), "semantic_hit=1") != null);
+    }
+}
+
+test "watch selects again when an edit renumbers the tests" {
+    if (!Session.supported) return error.SkipZigTest;
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try dir.dir.realPathFileAlloc(t.io, ".", a);
+    const source = try std.fs.path.join(a, &.{ path, "rows.rs" });
+    const cache = try std.fs.path.join(a, &.{ path, "rows.bxec" });
+    var session = try Session.init(t.allocator);
+    defer session.deinit();
+    const tests =
+        \\#[test] fn excluded() { assert_eq!(0, 1); }
+        \\#[test] #[ignore] fn selected() { assert_eq!(value(), 4); }
+    ;
+    const added = "#[test] fn another() { assert_eq!(0, 1); } #[test] fn selected_first() {} ";
+    // The third and sixth runs reuse the resident table, and with it the rows.
+    for ([_]Bytes{ "", "", "", added, added, added }, [_]u8{ '4', '5', '6', '4', '5', '6' }, 0..) |extra, value, i| {
+        try dir.dir.writeFile(t.io, .{ .sub_path = "rows.rs", .data = try std.fmt.allocPrint(a, "fn value() -> i32 {{ {c} }} {s}{s}", .{ value, extra, tests }) });
+        var out = Io.Writer.Allocating.init(a);
+        const status = try executeOnce(t.allocator, t.io, .empty, &.{ source, "--watch", "--inc-cache", cache, "--filter", "selected", "--include-ignored", "--stats" }, &out.writer, true, dir.dir, &session);
+        const pass = value == '4';
+        try t.expectEqual(@as(u8, @intFromBool(!pass)), status);
+        const expected: Bytes = if (i < 3)
+            (if (pass) "1 passed; 0 failed" else "0 passed; 1 failed")
+        else
+            (if (pass) "2 passed; 0 failed" else "1 passed; 1 failed");
+        try t.expect(std.mem.find(u8, out.written(), expected) != null);
+        try t.expect(std.mem.find(u8, out.written(), "ignored") == null);
+        try t.expectEqual(i % 3 == 2, std.mem.find(u8, out.written(), "semantic_hit=1") != null);
+    }
+}
+
+test "watch rebinds inherited macro aliases and invalidates cached member expansions" {
+    if (!Session.supported) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = tmp.dir;
+    inline for (.{ "app", "defs" }) |name| {
+        try dir.createDirPath(t.io, name ++ "/src");
+        const deps = if (comptime std.mem.eql(u8, name, "app")) "[dependencies]\ndefs = { path = \"../defs\" }\n" else "";
+        try dir.writeFile(t.io, .{ .sub_path = name ++ "/Cargo.toml", .data = "[package]\nname = \"" ++ name ++ "\"\nversion = \"0.1.0\"\n" ++ deps });
+    }
+    const path = try dir.realPathFileAlloc(t.io, "app", a);
+    const cache = try std.fs.path.join(a, &.{ try dir.realPathFileAlloc(t.io, ".", a), "test.bxec" });
+    var session = try Session.init(t.allocator);
+    defer session.deinit();
+    try dir.writeFile(t.io, .{ .sub_path = "app/src/child.rs", .data = "use super::emit; emit!();" });
+    const first = "use defs::one as emit; mod child; ";
+    const second = "use defs::two as emit; mod child; ";
+    const check = "#[test] fn check() { assert_eq!(child::value(), 1); }";
+    for ([_]Bytes{ first ++ check, first ++ check ++ "\n", second ++ check, second ++ check ++ "\n", second ++ check ++ "\n" }, 0..) |source, i| {
+        if (i == 0 or i == 4) {
+            const defs = "#[macro_export] macro_rules! one { () => { pub fn value() -> i32 { 1 } } }\n" ++
+                "#[macro_export] macro_rules! two { () => { pub fn value() -> i32 { ";
+            try dir.writeFile(t.io, .{ .sub_path = "defs/src/lib.rs", .data = if (i == 0) defs ++ "2 } } }" else defs ++ "1 } } }" });
+        }
+        try dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = source });
+        var out = Io.Writer.Allocating.init(a);
+        const status = try executeOnce(t.allocator, t.io, .empty, &.{ path, "--watch", "--inc-cache", cache, "--stats" }, &out.writer, true, dir, &session);
+        try t.expectEqual(@as(u8, @intFromBool(i == 2 or i == 3)), status);
+        try t.expect(std.mem.find(u8, out.written(), if (i == 1 or i == 3) "macro_hits=1" else "macro_hits=0") != null);
+    }
+}
+
+test "incremental CLI retains imported macros across member edits but invalidates transitive definitions" {
+    if (builtin.os.tag != .linux or !wire.incremental_supported) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = tmp.dir;
+    inline for (.{ "app", "middle", "leaf" }, .{ "middle", "leaf", "" }) |pkg, dep| {
+        try dir.createDirPath(t.io, pkg ++ "/src");
+        const deps = if (dep.len == 0) "" else "[dependencies]\n" ++ dep ++ " = { path = \"../" ++ dep ++ "\" }\n";
+        try dir.writeFile(t.io, .{ .sub_path = pkg ++ "/Cargo.toml", .data = "[package]\nname = \"" ++ pkg ++ "\"\nversion = \"0.1.0\"\n" ++ deps });
+    }
+    try dir.writeFile(t.io, .{ .sub_path = "middle/src/lib.rs", .data = "leaf::provide!();" });
+    try dir.writeFile(t.io, .{ .sub_path = "app/src/value", .data = "abc" });
+    const path = try dir.realPathFileAlloc(t.io, "app", a);
+    const cache = try std.fs.path.join(a, &.{ try dir.realPathFileAlloc(t.io, ".", a), "test.bxec" });
+    const initial = "#[test] fn check() { assert_eq!(middle::answer(), 1); }";
+    const edited = "#[test] fn check() { assert_eq!(include_str!(\"value\"), \"abc\"); assert_eq!(middle::answer(), 2); }";
+    for ([_]Bytes{ initial, edited, edited, edited, edited }, 0..) |src, i| {
+        if (i == 0 or i == 3) {
+            const body = try std.fmt.allocPrint(a, "#[macro_export] macro_rules! provide {{ () => {{ pub fn answer() -> i32 {{ {d} }} }} }}", .{if (i == 0) @as(u32, 1) else 2});
+            try dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = body });
+        }
+        if (i == 4) try dir.writeFile(t.io, .{ .sub_path = "app/src/value", .data = "xyz" });
+        try dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = src });
+        var out = Io.Writer.Allocating.init(a);
+        const status = try execute(t.allocator, t.io, .empty, &.{ path, "--inc-cache", cache, "--stats" }, &out.writer, true, dir);
+        try t.expectEqual(@as(u8, @intFromBool(i != 0 and i != 3)), status);
+        if (i == 1) try t.expect(std.mem.find(u8, out.written(), "dependency_hits=2 import_hits=1") != null);
+        try t.expectEqual(i == 2, std.mem.find(u8, out.written(), "preparse_hits=1") != null);
     }
 }

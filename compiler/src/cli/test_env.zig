@@ -18,6 +18,226 @@ const Target = @import("target.zig").Target;
 const absolute = @import("build_cmd.zig").absolute;
 const emitBuild = @import("build_cmd.zig").emitBuild;
 
+const jit = @import("../codegen/jit.zig");
+const NativeLinks = jit.JitArena.NativeLinks;
+const Watch = @import("../store/linux_watch.zig").Watch;
+
+/// Search only directories supplied by the caller. Cargo links values are
+/// names, never paths. Do not guess among stale target/build directories.
+pub fn nativeLibraries(tmp: Allocator, io: Io, environ: std.process.Environ, names_from_cargo: []const Bytes, explicit: []const Bytes, watch: ?*Watch) !NativeLinks {
+    var libs: std.ArrayList(NativeLinks.Library) = .empty;
+    for (explicit) |path| {
+        const filename = if (std.fs.path.isAbsolute(path)) try tmp.dupeSentinel(u8, path, 0) else try std.fmt.allocPrintSentinel(tmp, "./{s}", .{path}, 0);
+        try libs.append(tmp, .{ .path = filename });
+    }
+    if (names_from_cargo.len == 0) return .{ .libraries = libs.items };
+    const darwin = builtin.os.tag.isDarwin();
+    const search = workspace.lookupEnv(environ, if (darwin) "DYLD_LIBRARY_PATH" else "LD_LIBRARY_PATH") orelse return .{ .libraries = libs.items };
+    const suffix = if (darwin) ".dylib" else ".so";
+    names: for (names_from_cargo) |name| {
+        if (name.len == 0) continue;
+        for (name) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') continue :names;
+        }
+        const filename = try std.fmt.allocPrint(tmp, "lib{s}{s}", .{ name, suffix });
+        for (libs.items) |lib| {
+            if (eq(std.fs.path.basename(lib.path), filename)) continue :names;
+        }
+        var dirs = std.mem.tokenizeScalar(u8, search, ':');
+        while (dirs.next()) |dir| {
+            if (!std.fs.path.isAbsolute(dir)) continue;
+            const path = try std.fs.path.joinZ(tmp, &.{ dir, filename });
+            // Arm before probing: a missing, higher-priority candidate can
+            // be created while this invocation uses a later directory.
+            if (watch) |w| try w.path(path);
+            if (!try workspace.pathExists(io, path)) {
+                tmp.free(path);
+                continue;
+            }
+            try libs.append(tmp, .{ .path = path });
+            break;
+        }
+    }
+    return .{ .libraries = libs.items };
+}
+
+test "watch rechecks native search order when a missing library appears" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try dir.dir.createDirPath(t.io, "first");
+    try dir.dir.createDirPath(t.io, "second");
+    try dir.dir.writeFile(t.io, .{ .sub_path = "second/libsample.so", .data = "" });
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", a);
+    const env = try std.fmt.allocPrintSentinel(a, "LD_LIBRARY_PATH={s}/first:{s}/second", .{ root, root }, 0);
+    const environ: std.process.Environ = .{ .block = .{ .slice = &.{env.ptr} } };
+    var watch = try Watch.init(t.allocator);
+    defer watch.deinit();
+    const before = try nativeLibraries(a, t.io, environ, &.{"sample"}, &.{}, &watch);
+    try t.expect(std.mem.endsWith(u8, before.libraries[0].path, "/second/libsample.so"));
+    try t.expect(!try watch.changed());
+    try dir.dir.writeFile(t.io, .{ .sub_path = "first/libsample.so", .data = "" });
+    try t.expect(try watch.changed());
+    const after = try nativeLibraries(a, t.io, environ, &.{"sample"}, &.{}, &watch);
+    try t.expect(std.mem.endsWith(u8, after.libraries[0].path, "/first/libsample.so"));
+}
+
+pub fn linkError(links: *const NativeLinks, err: anyerror) anyerror {
+    if (links.missing) |symbol| return diagnose("unresolved native symbol '{s}'; use --native-lib <path> to supply its shared library", .{symbol});
+    if (err == error.NativeLibraryLoadFailed and comptime jit.test_supported) {
+        const reason = if (std.c.dlerror()) |msg| std.mem.span(msg) else "dynamic loader error";
+        return diagnose("cannot load native library '{s}': {s}", .{ links.libraries[links.opened].path, reason });
+    }
+    return err;
+}
+
+/// A test process starts with zeroed runtime slots. Fold only slots whose
+/// installer is absent from the complete module, before inlining and DCE.
+/// This removes unreachable host calls, without treating externs as pure.
+pub fn specializeRuntime(out: *@import("../sema/lower.zig").LoweredModule) void {
+    const runtime = @import("../sema/runtime_helpers/common.zig");
+    const ssa = @import("../ir/ssa/mod.zig");
+    const symbols = &out.module.extern_sym_map;
+    const no_catcher = !symbols.contains("_setjmp");
+    const single_thread = !symbols.contains("pthread_getspecific");
+    var may_stream = false;
+    for (out.module.functions.items) |*f| {
+        const ops = f.insts.items(.op);
+        if (!may_stream and out.vec_extend_fn != null)
+            may_stream = std.mem.findScalar(ssa.Op, ops, .fn_ptr) != null;
+        if ((!no_catcher and !single_thread) or std.mem.findScalar(ssa.Op, ops, .global_addr) == null) continue;
+        const lhs = f.insts.items(.lhs);
+        for (ops, 0..) |op, i| {
+            if (op != .load64 or f.insts.items(.rhs)[i] != 0 or ops[lhs[i]] != .global_addr) continue;
+            const slot = lhs[lhs[i]];
+            if ((no_catcher and slot == runtime.CATCH_TOP_OFF) or (single_thread and slot == runtime.ALLOC_TLS_GET_FN_OFF))
+                f.insts.set(i, ssa.Inst.makeConst(.u64, 0));
+        }
+    }
+    // A text writer stores a function pointer in its frame. Without one,
+    // the shared Vec extension helper can only be writing to a byte buffer.
+    if (!may_stream) {
+        const extend = out.vec_extend_fn orelse return;
+        const f = &out.module.functions.items[extend];
+        const ops = f.insts.items(.op);
+        for (ops, f.insts.items(.rhs), 0..) |op, rhs, i| {
+            if (op == .cmp_eq and ops[rhs] == .const_u64 and
+                f.constValueAt(rhs) == @import("../sema/runtime_helpers/vector.zig").TextWriter.marker)
+                f.insts.set(i, ssa.Inst.makeConst(.i1, 0));
+        }
+    }
+}
+
+const TestExit = enum(u8) { invocation_failed = 101, timeout, pass, fail };
+
+/// Runs each test in its own process, one at a time. A native fault must not
+/// take down the harness or count as an expected panic. The child inherits
+/// the compiled image, argv and descriptors. Its timer can only interrupt the
+/// JIT thread, never a parked compiler worker.
+///
+/// A fork copies page tables in proportion to the compiler's memory. If
+/// another test follows, its child is forked while the current test runs. It
+/// gets its test, and starts its timer, only after the current child is reaped.
+pub const TestRunner = struct {
+    arena: *const jit.JitArena,
+    timeout_ms: u32,
+    spare: ?Spare = null,
+
+    const Job = extern struct { id: u32, should_panic: bool };
+    const Spare = struct {
+        pid: std.c.pid_t,
+        gate: [2]std.c.fd_t,
+
+        // The child exits if the gate closes before it receives a test.
+        fn close(self: Spare) void {
+            for (self.gate) |fd| _ = std.c.close(fd);
+        }
+    };
+
+    pub fn run(self: *TestRunner, id: u32, should_panic: bool, more: bool) !@import("../report/mod.zig").TestStatus {
+        if (comptime !jit.test_supported) return error.UnsupportedPlatform;
+        const pid = try self.start(.{ .id = id, .should_panic = should_panic });
+        if (more) self.spare = self.prepare();
+        const status = try reap(pid);
+        if (status & 0x7f != 0) return .fail;
+        return switch (status >> 8) {
+            @backingInt(TestExit.invocation_failed) => error.TestInvocationFailed,
+            @backingInt(TestExit.timeout) => .timeout,
+            @backingInt(TestExit.pass) => .pass,
+            else => .fail,
+        };
+    }
+
+    pub fn deinit(self: *TestRunner) void {
+        if (comptime !jit.test_supported) return;
+        const spare = self.spare orelse return;
+        self.spare = null;
+        spare.close();
+        _ = reap(spare.pid) catch |err| std.log.err("cannot reap an unused test process: {s}", .{@errorName(err)});
+    }
+
+    fn start(self: *TestRunner, job: Job) !std.c.pid_t {
+        if (self.spare) |spare| {
+            self.spare = null;
+            // The read end is still open here, so this cannot raise SIGPIPE.
+            const sent = while (true) {
+                const n = std.c.write(spare.gate[1], std.mem.asBytes(&job), @sizeOf(Job));
+                if (n >= 0 or std.c.errno(n) != .INTR) break n;
+            };
+            spare.close();
+            if (sent == @sizeOf(Job)) return spare.pid;
+            _ = try reap(spare.pid);
+            return error.TestInvocationFailed;
+        }
+        const pid = std.c.fork();
+        if (pid < 0) return error.ForkFailed;
+        if (pid == 0) self.child(job);
+        return pid;
+    }
+
+    /// Null is not a failure: the next run then forks its own child, and
+    /// reports the error if the system still refuses.
+    fn prepare(self: *const TestRunner) ?Spare {
+        var gate: [2]std.c.fd_t = undefined;
+        if (std.c.pipe(&gate) != 0) return null;
+        const pid = std.c.fork();
+        if (pid == 0) {
+            _ = std.c.close(gate[1]);
+            var job: Job = undefined;
+            while (true) {
+                const n = std.c.read(gate[0], std.mem.asBytes(&job), @sizeOf(Job));
+                if (n == @sizeOf(Job)) break;
+                if (n >= 0 or std.c.errno(n) != .INTR) std.c._exit(0);
+            }
+            _ = std.c.close(gate[0]);
+            self.child(job);
+        }
+        const spare: Spare = .{ .pid = pid, .gate = gate };
+        if (pid > 0) return spare;
+        spare.close();
+        return null;
+    }
+
+    fn child(self: *const TestRunner, job: Job) noreturn {
+        const outcome = self.arena.callTestWithTimeout(job.id, self.timeout_ms) catch std.c._exit(@backingInt(TestExit.invocation_failed));
+        if (outcome == .timed_out) std.c._exit(@backingInt(TestExit.timeout));
+        const ok = if (job.should_panic) outcome == .panicked else outcome == .passed;
+        std.c._exit(@backingInt(if (ok) TestExit.pass else TestExit.fail));
+    }
+
+    fn reap(pid: std.c.pid_t) !c_int {
+        var status: c_int = 0;
+        while (std.c.waitpid(pid, &status, 0) < 0) {
+            if (std.c.errno(-1) != .INTR) return error.WaitFailed;
+        }
+        return status;
+    }
+};
+
 // Cargo metadata must agree between compile-time env! and the guest's envp.
 // Keep copies of the old values since setenv can invalidate getenv pointers.
 pub const TestEnv = struct {
@@ -112,9 +332,13 @@ pub const TestEnv = struct {
         const file_paths = ws.files.items(.path);
         const file_srcs = ws.files.items(.src);
         var need_bins = false;
+        // Entries follow file order. Scan each source once, not once per test.
+        var scanned: u32 = workspace.NONE;
         for (res.test_items.items) |entry| {
             if (entry.ignored) continue;
             const fi = item_files[entry.item_id];
+            if (fi == scanned) continue;
+            scanned = fi;
             const fpath = ws.interner.get(file_paths[fi]);
             if (std.mem.find(u8, file_srcs[fi], "CARGO_BIN_EXE_") != null) {
                 need_bins = true;

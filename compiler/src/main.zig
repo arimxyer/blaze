@@ -297,7 +297,11 @@ fn printUsage(w: anytype) !void {
         \\  test accepts --timeout-ms <N> per JIT test (default 5000).
         \\  blaze verify --shallow <file.rs> [--emit-cert=<dir> [--target=<target>] [--store-cert]]
         \\  blaze check [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
-        \\  blaze test [--inc | --inc-cache <path> | --no-cache] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>]... [--exact] [--ignored | --include-ignored] [--list] [--nocapture | --show-output] [--jobs <N> | -j <N>] [--release] [--stats]
+        \\  blaze test [--watch] [--inc | --inc-cache <path> | --no-cache] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--native-lib <path>]... [--filter <pat>]... [--exact] [--ignored | --include-ignored] [--list] [--nocapture | --show-output] [--jobs <N> | -j <N>] [--release] [--stats]
+        \\    --inc reuses passing tests on Linux x86-64 and Apple Silicon macOS. Tests with external inputs run every time.
+        \\    --watch keeps a Linux x86-64 compiler session open for a local path. It implies --inc and reruns on input changes. Ctrl-C stops it.
+        \\    --native-lib loads a trusted shared library for JIT tests. Relative paths start at the current directory.
+        \\    For missing symbols, blaze test searches absolute LD_LIBRARY_PATH directories (DYLD_LIBRARY_PATH on macOS) for Cargo package.links names.
         \\  blaze gpu emit --target=metal|ptx|spirv|wgsl FILE
         \\  blaze gpu run FILE | blaze run --gpu=metal FILE
         \\    Map fn kernel(tid: u32) -> u32 over 1048576 lanes (straight-line +, -, *, &, |, ^).

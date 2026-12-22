@@ -79,10 +79,16 @@ pub fn computeAllDigests(a: A, g: CallGraph, inputs: *const CapInputs) ![]Transi
     if (n > std.math.maxInt(u32)) return error.InvalidFnId;
     const out = try a.alloc(TransitiveInfo, n);
     errdefer a.free(out);
-    try computeAllDigestsInto(a, g, inputs, out);
+    try computeAllDigestsInto(a, g, inputs, out, &.{}, {}, null);
     return out;
 }
-fn computeAllDigestsInto(a: A, g: CallGraph, inputs: *const CapInputs, out: []TransitiveInfo) !void {
+
+const Component = struct {
+    members: []const FnId,
+    needed: bool = false,
+};
+
+fn computeAllDigestsInto(a: A, g: CallGraph, inputs: *const CapInputs, out: []TransitiveInfo, ids: []const FnId, ctx: anytype, comptime bodyFn: anytype) !void {
     const n = g.nodes.len;
     if (n > std.math.maxInt(u32)) return error.InvalidFnId;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -98,7 +104,13 @@ fn computeAllDigestsInto(a: A, g: CallGraph, inputs: *const CapInputs, out: []Tr
     var top: usize = 0;
     var seq: u32 = 0;
     var component: u32 = 0;
-    var h = H.init(.{});
+    var digests: Digests = .{ .tmp = tmp, .graph = g, .inputs = inputs, .state = state, .out = out };
+    // Only lazy suites need to retain Tarjan's callee-first order. A pure
+    // component can still be reachable exclusively through impure tests.
+    const lazy = @TypeOf(bodyFn) != @TypeOf(null);
+    const components = if (lazy) try tmp.alloc(Component, n) else {};
+    const order = if (lazy) try tmp.alloc(FnId, n) else {};
+    var saved: usize = 0;
     for (g.nodes, 0..) |root, i| {
         if (root.fn_id != i) return error.InvalidFnId;
         if (state[i].index != 0) continue;
@@ -149,49 +161,97 @@ fn computeAllDigestsInto(a: A, g: CallGraph, inputs: *const CapInputs, out: []Tr
                 }
             }
             const caps: Cap = @bitCast(mask);
-            h.reset();
-            const raw = std.mem.asBytes;
-            h.update(&("BXSC".* ++ [_]u8{@backingInt(g.target_isa)} ++ raw(&mask).* ++ raw(&@as(u32, @intCast(members.len))).*));
             for (members) |m| {
-                const node = &g.nodes[m];
-                h.update(&(raw(&m).* ++ node.body_val_id));
-                inline for (.{ node.env_reads, node.fs_reads }, 0..) |reads, k| {
-                    for (try sorted(Str, tmp, reads)) |name| {
-                        h.update(&.{k + 2});
-                        field(&h, name);
-                        const value = if (k == 0) inputs.getEnv(name) else inputs.getFile(name);
-                        h.update(&.{@intFromBool(value != null)});
-                        if (value) |v| {
-                            if (k == 0) field(&h, v) else h.update(&v);
-                        }
-                    }
-                }
-                for (try sorted(u32, tmp, node.callees)) |to| {
-                    if (out[to].scc_id == component) {
-                        h.update(&([_]u8{0} ++ raw(&state[to].local).*));
-                    } else {
-                        h.update(&([_]u8{1} ++ out[to].digest));
-                    }
-                }
-                h.update(&.{4});
+                out[m].transitive_caps = caps;
+                out[m].cacheable = !caps.isImpure();
             }
-            var group: Digest = undefined;
-            h.final(&group);
-            if (members.len == 1) {
-                out[members[0]] = .{ .digest = group, .transitive_caps = caps, .cacheable = !caps.isImpure(), .scc_id = component };
+            if (!lazy) {
+                try digests.hashComponent(members, ctx, bodyFn);
+            } else if (caps.isImpure()) {
+                components[component] = .{ .members = &.{} };
             } else {
-                for (members) |m| {
-                    var d: Digest = undefined;
-                    h.reset();
-                    h.update(&("BXFN".* ++ raw(&m).* ++ group));
-                    h.final(&d);
-                    out[m] = .{ .digest = d, .transitive_caps = caps, .cacheable = !caps.isImpure(), .scc_id = component };
-                }
+                const copy = order[saved..][0..members.len];
+                @memcpy(copy, members);
+                saved += members.len;
+                components[component] = .{ .members = copy };
             }
             component += 1;
         }
     }
+    if (!lazy) return;
+
+    for (ids) |id| {
+        if (id >= n) return error.InvalidFnId;
+        if (out[id].cacheable) components[out[id].scc_id].needed = true;
+    }
+    // Propagate demand from callers to callees, then hash in dependency order.
+    var i = component;
+    while (i != 0) {
+        i -= 1;
+        if (!components[i].needed) continue;
+        for (components[i].members) |m| {
+            for (g.nodes[m].callees) |to| components[out[to].scc_id].needed = true;
+        }
+    }
+    for (components[0..component]) |group| {
+        if (group.needed) try digests.hashComponent(group.members, ctx, bodyFn);
+    }
 }
+
+const Digests = struct {
+    tmp: A,
+    graph: CallGraph,
+    inputs: *const CapInputs,
+    state: []const State,
+    out: []TransitiveInfo,
+    hasher: H = H.init(.{}),
+
+    fn hashComponent(self: *Digests, members: []const FnId, ctx: anytype, comptime bodyFn: anytype) !void {
+        const out = self.out;
+        const component = out[members[0]].scc_id;
+        const mask: u32 = @bitCast(out[members[0]].transitive_caps);
+        const h = &self.hasher;
+        h.reset();
+        const raw = std.mem.asBytes;
+        h.update(&("BXSC".* ++ [_]u8{@backingInt(self.graph.target_isa)} ++ raw(&mask).* ++ raw(&@as(u32, @intCast(members.len))).*));
+        for (members) |m| {
+            const node = &self.graph.nodes[m];
+            const body = if (@TypeOf(bodyFn) == @TypeOf(null)) node.body_val_id else bodyFn(ctx, m);
+            h.update(&(raw(&m).* ++ body));
+            inline for (.{ node.env_reads, node.fs_reads }, 0..) |reads, k| {
+                for (try sorted(Str, self.tmp, reads)) |name| {
+                    h.update(&.{k + 2});
+                    field(h, name);
+                    const value = if (k == 0) self.inputs.getEnv(name) else self.inputs.getFile(name);
+                    h.update(&.{@intFromBool(value != null)});
+                    if (value) |v| {
+                        if (k == 0) field(h, v) else h.update(&v);
+                    }
+                }
+            }
+            for (try sorted(u32, self.tmp, node.callees)) |to| {
+                if (out[to].scc_id == component) {
+                    h.update(&([_]u8{0} ++ raw(&self.state[to].local).*));
+                } else {
+                    h.update(&([_]u8{1} ++ out[to].digest));
+                }
+            }
+            h.update(&.{4});
+        }
+        var group: Digest = undefined;
+        h.final(&group);
+        if (members.len == 1) {
+            out[members[0]].digest = group;
+        } else {
+            for (members) |m| {
+                h.reset();
+                h.update(&("BXFN".* ++ raw(&m).* ++ group));
+                h.final(&out[m].digest);
+            }
+        }
+    }
+};
+
 pub fn computeTransitiveDigest(a: A, g: CallGraph, inputs: *const CapInputs, id: u32) !TransitiveInfo {
     if (id >= g.nodes.len) return error.InvalidFnId;
     const all = try computeAllDigests(a, g, inputs);
@@ -281,7 +341,7 @@ pub const MappedCache = struct {
     pub fn openAndVerify(path: [*:0]const u8) !MappedCache {
         if (@import("builtin").os.tag == .windows) return error.Unsupported;
         const fd = c.open(path, .{ .ACCMODE = .RDONLY });
-        if (fd < 0) return error.OpenFailed;
+        if (fd < 0) return if (c.errno(fd) == .NOENT) error.FileNotFound else error.OpenFailed;
         defer _ = c.close(fd);
         const len = @import("platform.zig").mappingSize(fd) catch return error.StatFailed;
         if (len < 64) return bad;
@@ -435,23 +495,37 @@ pub const IncrementalExecEngine = struct {
         s.store.deinit();
     }
     pub fn runSuite(s: *IncrementalExecEngine, g: CallGraph, inputs: *const CapInputs, ids: []const FnId, ctx: anytype, execFn: anytype) !SuiteReport {
+        return s.runSuiteWithBody(g, inputs, ids, ctx, null, execFn);
+    }
+
+    /// A body provider replaces FnNode.body_val_id for the cacheable test
+    /// closures only. Validation still covers every node and edge. The
+    /// executor of such a suite also learns if another test follows.
+    pub fn runSuiteWithBody(s: *IncrementalExecEngine, g: CallGraph, inputs: *const CapInputs, ids: []const FnId, ctx: anytype, comptime bodyFn: anytype, execFn: anytype) !SuiteReport {
         const start = now();
         const a = s.store.a;
         var out_buf: [2048]TransitiveInfo = undefined;
         const all = if (g.nodes.len <= out_buf.len) out_buf[0..g.nodes.len] else try a.alloc(TransitiveInfo, g.nodes.len);
         defer if (g.nodes.len > out_buf.len) a.free(all);
-        try computeAllDigestsInto(a, g, inputs, all);
+        try computeAllDigestsInto(a, g, inputs, all, ids, ctx, bodyFn);
         var ran: std.ArrayList(FnId) = .empty;
         defer ran.deinit(a);
         var forced: usize = 0;
+        // Verdict keys include the function ID, so running one test cannot
+        // settle another. Finish the lookups before the first execution.
         for (ids) |id| {
             if (id >= all.len) return error.InvalidFnId;
-            const info = all[id];
-            if (info.cacheable and s.store.lookupVerdict(info.digest) != null) continue;
-            if (!info.cacheable) forced += 1;
+            const info = &all[id];
+            if (info.cacheable) {
+                if (s.store.lookupVerdict(info.digest)) |cached| {
+                    if (cached.exit_code == 0) continue;
+                }
+            } else forced += 1;
             try ran.append(a, id);
-            const v = try execFn(ctx, id);
-            if (info.cacheable) try s.store.putVerdict(info.digest, v);
+        }
+        for (ran.items, 1..) |id, next| {
+            const v = if (comptime @TypeOf(bodyFn) != @TypeOf(null)) try execFn(ctx, id, next < ran.items.len) else try execFn(ctx, id);
+            if (all[id].cacheable and v.exit_code == 0) try s.store.putVerdict(all[id].digest, v);
         }
         const list = try ran.toOwnedSlice(a);
         return .{ .total_tests = ids.len, .executed_tests = list.len, .cache_hits = ids.len - list.len, .impure_forced = forced, .executed_ids = list, .elapsed_ns = now() - start };
@@ -464,3 +538,48 @@ pub const IncrementalExecEngine = struct {
         return .{ .output = s.store.lookupMemo(info.digest, k).?, .cache_hit = false };
     }
 };
+
+test "lazy verdicts reuse shared recursion but skip dependencies of impure tests" {
+    const a = std.testing.allocator;
+    var inputs = CapInputs.init(a);
+    defer inputs.deinit();
+    var engine = IncrementalExecEngine.init(a);
+    defer engine.deinit();
+    var nodes = [_]FnNode{
+        .{ .fn_id = 0, .body_val_id = hash("impure"), .callees = &.{ 1, 2, 3 } },
+        .{ .fn_id = 1, .body_val_id = hash("clock"), .capability_mask = .{ .clock = true } },
+        .{ .fn_id = 2, .body_val_id = hash("private") },
+        .{ .fn_id = 3, .body_val_id = hash("shared"), .callees = &.{4} },
+        .{ .fn_id = 4, .body_val_id = hash("recursive"), .callees = &.{3} },
+        .{ .fn_id = 5, .body_val_id = hash("pure"), .callees = &.{4} },
+    };
+    const graph: CallGraph = .{ .nodes = &nodes, .target_isa = .x86_64 };
+    const warm = try computeTransitiveDigest(a, graph, &inputs, 5);
+    try engine.store.putVerdict(warm.digest, .{});
+    const Runner = struct {
+        nodes: []const FnNode,
+        reads: [6]u8 = @splat(0),
+        more: [6]bool = @splat(false),
+
+        fn body(self: *@This(), id: FnId) Digest {
+            self.reads[id] += 1;
+            return self.nodes[id].body_val_id;
+        }
+        fn execute(self: *@This(), id: FnId, more: bool) !Verdict {
+            self.more[id] = more;
+            return .{};
+        }
+    };
+    const ids = [_]FnId{ 0, 5 };
+    for (0..2) |edit| {
+        if (edit == 1) nodes[3].body_val_id = hash("changed");
+        var runner: Runner = .{ .nodes = &nodes };
+        const report = try engine.runSuiteWithBody(graph, &inputs, &ids, &runner, Runner.body, Runner.execute);
+        defer report.deinit(a);
+        try std.testing.expectEqualSlices(FnId, ids[0 .. 1 + edit], report.executed_ids);
+        try std.testing.expectEqual(1, report.impure_forced);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 1, 1, 1 }, &runner.reads);
+        // A cached test does not follow. The last execution has no successor.
+        try std.testing.expectEqualSlices(bool, &.{ edit == 1, false, false, false, false, false }, &runner.more);
+    }
+}

@@ -59,11 +59,12 @@ const Fixture = struct {
 const Runner = struct {
     ids: [500]Id = undefined,
     count: usize = 0,
+    exit_code: i32 = 0,
 
     fn execute(r: *Runner, id: Id) !x.Verdict {
         r.ids[r.count] = id;
         r.count += 1;
-        return .{ .stdout_hash = x.hash(std.mem.asBytes(&id)) };
+        return .{ .stdout_hash = x.hash(std.mem.asBytes(&id)), .exit_code = r.exit_code };
     }
 };
 
@@ -127,6 +128,51 @@ test "500 tests over 2000 functions: isolated edits and capability changes" {
         try t.expect(warm < 500_000);
         try t.expect(edit < 500_000);
     }
+}
+
+test "runSuite retries failures, including persisted nonzero verdicts, until a pass" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var buf: [100]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "/tmp/bxec-retry-{d}-{d}", .{ std.c.getpid(), x.now() }, 0);
+    defer _ = std.c.unlink(path);
+    var engine = Engine.init(a);
+    defer engine.deinit();
+    var inputs = x.CapInputs.init(a);
+    defer inputs.deinit();
+    const graph: x.CallGraph = .{ .nodes = &.{.{ .fn_id = 0, .body_val_id = x.hash("test") }}, .target_isa = .x86_64 };
+    const digest = (try x.computeTransitiveDigest(a, graph, &inputs, 0)).digest;
+    var runner: Runner = .{ .exit_code = 1 };
+    const cold = try engine.runSuite(graph, &inputs, &.{0}, &runner, Runner.execute);
+    defer cold.deinit(a);
+    try t.expect(engine.store.lookupVerdict(digest) == null);
+
+    try engine.store.putVerdict(digest, .{ .exit_code = 7 });
+    try engine.store.saveAtomic(path);
+    try engine.store.reloadMapped(path);
+    const retry = try engine.runSuite(graph, &inputs, &.{0}, &runner, Runner.execute);
+    defer retry.deinit(a);
+    try t.expectEqual(0, retry.cache_hits);
+    try t.expectEqual(2, runner.count);
+    try t.expectEqual(7, engine.store.lookupVerdict(digest).?.exit_code);
+
+    runner.exit_code = 0;
+    const recovery = try engine.runSuite(graph, &inputs, &.{0}, &runner, Runner.execute);
+    defer recovery.deinit(a);
+    try t.expectEqual(1, recovery.executed_tests);
+    try engine.store.saveAtomic(path);
+    try engine.store.reloadMapped(path);
+    const warm = try engine.runSuite(graph, &inputs, &.{0}, &runner, Runner.execute);
+    defer warm.deinit(a);
+    try t.expectEqual(1, warm.cache_hits);
+    try t.expectEqual(3, runner.count);
+}
+
+test "only a missing cache reports FileNotFound" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var buf: [100]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "/tmp/bxec-absent-{d}-{d}", .{ std.c.getpid(), x.now() }, 0);
+    try t.expectError(error.FileNotFound, x.MappedCache.openAndVerify(path));
+    try t.expectError(error.OpenFailed, x.MappedCache.openAndVerify("/dev/null/cache"));
 }
 
 fn echo(count: *usize, args: []const u8) ![]const u8 {

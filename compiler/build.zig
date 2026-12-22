@@ -9,6 +9,56 @@ pub const build = if (zig.major == 0 and zig.minor == 17) buildBlaze else @compi
     .{ zig.major, zig.minor, zig.patch },
 ));
 
+// Zig's native Linux linker does not emit a GNU build ID. Bind cached
+// verdicts to the compiler inputs once at build time, not on every test run.
+fn compilerDigest(b: *std.Build, target: std.Target, optimize: std.builtin.OptimizeMode) ![32]u8 {
+    const io = b.graph.io;
+    const src = b.path("src");
+    b.dependOnDirectoryContents(src);
+    const dir = try b.root.openDir(io, "src", .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(b.allocator);
+    defer walker.deinit();
+    const Hash = std.crypto.hash.Blake3;
+    var files: std.ArrayList([32]u8) = .empty;
+    var buf: [16384]u8 = undefined;
+    while (try walker.next(io)) |entry| {
+        const path = src.path(b, entry.path);
+        if (entry.kind == .directory) {
+            b.dependOnDirectoryContents(path);
+            continue;
+        }
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        b.dependOnFileContents(path);
+        const file = try entry.dir.openFile(io, entry.basename, .{});
+        defer file.close(io);
+        var h = Hash.init(.{});
+        h.update(entry.path[0 .. entry.path.len + 1]);
+        while (true) {
+            const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            h.update(buf[0..n]);
+        }
+        h.final(try files.addOne(b.allocator));
+    }
+    std.mem.sort([32]u8, files.items, {}, struct {
+        fn less(_: void, a: [32]u8, c: [32]u8) bool {
+            return std.mem.lessThan(u8, &a, &c);
+        }
+    }.less);
+    var h = Hash.init(.{});
+    h.update(@embedFile("build.zig"));
+    h.update(@import("builtin").zig_version_string);
+    h.update(try target.zigTriple(b.allocator));
+    h.update(@tagName(optimize));
+    h.update(std.mem.sliceAsBytes(files.items));
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return digest;
+}
+
 fn buildBlaze(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -17,6 +67,12 @@ fn buildBlaze(b: *std.Build) void {
     // Zig 0.17.1 aarch64-macos: -fno-llvm leaks until OOM.
     // -fincremental panics with TODO(MachO2): load archive.
     const filters = b.option([]const []const u8, "filter", "Test name substring (repeatable)") orelse &.{};
+    const identity = b.addOptions();
+    if (target.result.os.tag == .linux) {
+        const digest = compilerDigest(b, target.result, optimize) catch |err|
+            std.process.fatal("cannot identify compiler sources: {t}", .{err});
+        identity.addOption([32]u8, "digest", digest);
+    }
 
     const main = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -26,6 +82,7 @@ fn buildBlaze(b: *std.Build) void {
         .link_libc = true,
     });
     const exe = b.addExecutable(.{ .name = "blaze", .root_module = main });
+    main.addOptions("compiler_identity", identity);
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
@@ -47,6 +104,7 @@ fn buildBlaze(b: *std.Build) void {
             .strip = strip,
             .link_libc = true,
         });
+        tests.addOptions("compiler_identity", identity);
         check.dependOn(&b.addTest(.{ .name = name, .root_module = tests }).step);
         // Zig discovers tests in transitive imports too. Scope full runs by
         // namespace so shared code does not run hardware tests in the PR gate.
@@ -56,7 +114,7 @@ fn buildBlaze(b: *std.Build) void {
             "e2e_tests.",         "store.daemon.",    "store.gh_fetch.",        "store.history_tests.", "store.item_",
             "store.store_tests.", "tier0.",           "fast.",                  "x86_64_tests.",        "ir.",
             "main.",              "codegen.aarch64.", "codegen.pe_coff_tests.", "lang.",                "cli.accel_wire.",
-            "sema.",              "l1_frontier.",
+            "sema.",              "l1_frontier.",     "cli.run_cmd.",           "store.test_module.",
         } else &.{ "accel.", "codegen.neon_kernels", "valid_store." };
         const runner = b.addRunArtifact(b.addTest(.{ .name = name, .root_module = tests, .filters = selected }));
         if (correctness) {

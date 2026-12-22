@@ -88,7 +88,10 @@ pub const WorkPool = struct {
     wait_policy: chase.WaitPolicy,
     fast_count: usize,
     threads: [63]std.Thread = undefined,
+    /// Bit 0 marks shared work. Bit 1 toggles only at a full barrier.
     epoch: Atomic(u32) align(64) = .init(0),
+    /// Shared jobs only: the job's epoch above bit 32, unclaimed helper lanes below.
+    tickets: Atomic(u64) align(64) = .init(0),
     sleeping_workers: Atomic(u32) align(64) = .init(0),
     completion: sync.Completion align(64) = .{},
     next_idx: Atomic(usize) align(64) = .init(0),
@@ -127,7 +130,7 @@ pub const WorkPool = struct {
     }
     fn stop(self: *WorkPool, n: usize) void {
         self.job = null;
-        self.publish();
+        self.publish(self.nextEpoch(false), std.math.maxInt(u32));
         for (self.threads[0..n]) |thread| thread.join();
     }
     pub fn deinit(self: *WorkPool) void {
@@ -143,10 +146,16 @@ pub const WorkPool = struct {
     pub fn resetAllArenas(self: *WorkPool) void {
         for (self.slots) |*s| s.arena.reset();
     }
-    fn publish(self: *WorkPool) void {
+    fn nextEpoch(self: *const WorkPool, shared: bool) u32 {
+        // A parked worker may miss any number of shared jobs, even a
+        // counter wrap. It must always distinguish consecutive full jobs.
+        const current = self.epoch.load(.monotonic);
+        return if (shared) (current +% 4) | 1 else (current ^ 2) & 2;
+    }
+    fn publish(self: *WorkPool, epoch: u32, wake: u32) void {
         // Strengthen release/acquire to SC so neither side can miss both announcements.
-        _ = self.epoch.fetchAdd(1, .seq_cst);
-        if (self.sleeping_workers.load(.seq_cst) > 0) self.io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
+        _ = self.epoch.swap(epoch, .seq_cst);
+        if (self.sleeping_workers.load(.seq_cst) > 0) self.io.futexWake(u32, &self.epoch.raw, wake);
     }
     fn worker(self: *WorkPool, id: usize) void {
         if (chase.apple_arm and self.fast_count > 0) _ = std.c.pthread_set_qos_class_self_np(workerQos(id, self.fast_count), 0);
@@ -165,9 +174,18 @@ pub const WorkPool = struct {
                 if (spins < 400) std.atomic.spinLoopHint() else self.wait_policy.spinWaitTimed();
             }
             seen = self.epoch.load(.acquire);
-            self.execute(self.job orelse return, id);
+            const lane = if (seen & 1 == 0) id else self.join(seen) orelse continue;
+            self.execute(self.job orelse return, lane);
             self.completion.finish(self.io);
         }
+    }
+    /// Claim a helper lane unless the dispatcher already closed that shared job.
+    fn join(self: *WorkPool, epoch: u32) ?usize {
+        var word = self.tickets.load(.monotonic);
+        while (word >> 32 == epoch and @as(u32, @truncate(word)) != 0) {
+            word = self.tickets.cmpxchgWeak(word, word - 1, .acquire, .monotonic) orelse return @as(u32, @truncate(word));
+        }
+        return null;
     }
     fn execute(self: *WorkPool, job: Job, id: usize) void {
         var wc = WorkerCtx{ .worker_id = id, .arena = &self.slots[id].arena };
@@ -180,8 +198,24 @@ pub const WorkPool = struct {
     pub fn parallelForLpt(self: *WorkPool, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void) void {
         self.dispatch(count, ctx, func, .lpt);
     }
+    /// Items must not wait on each other: the caller may run all of them.
     pub fn parallelForSteal(self: *WorkPool, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void) void {
         self.dispatch(count, ctx, func, .steal);
+    }
+
+    /// Run `func` on the caller and on at most `lanes - 1` idle workers, each
+    /// with a distinct lane below `lanes`. `func` must drain work that `ctx`
+    /// shares, so any subset of lanes completes it. Once the caller's lane
+    /// returns, workers that have not joined are neither admitted nor awaited.
+    pub fn parallelShare(self: *WorkPool, lanes: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, *WorkerCtx) void) void {
+        if (lanes == 0) return;
+        const Runner = struct {
+            fn run(_: *WorkPool, raw: *const anyopaque, wc: *WorkerCtx, _: usize) void {
+                const arg: *const @TypeOf(ctx) = @ptrCast(@alignCast(raw));
+                func(arg.*, wc.worker_id, wc);
+            }
+        };
+        self.runShared(.{ .context = @ptrCast(&ctx), .run = Runner.run, .count = lanes }, @min(lanes, self.slots.len) - 1);
     }
 
     /// A single-thread pool performs both roles in order.
@@ -243,7 +277,11 @@ pub const WorkPool = struct {
                 }
             }
         };
-        self.runJob(.{ .context = @ptrCast(&ctx), .run = Runner.run, .count = count });
+        const job: Job = .{ .context = @ptrCast(&ctx), .run = Runner.run, .count = count };
+        if (schedule != .steal) return self.runJob(job);
+        // Workers beyond the number of chunks could never claim one.
+        const chunks = (count - 1) / @max(1, count / (n * 4)) + 1;
+        self.runShared(job, @min(n, chunks) - 1);
     }
 
     fn runJob(self: *WorkPool, job: Job) void {
@@ -253,8 +291,27 @@ pub const WorkPool = struct {
         if (expected_done == 0) return self.execute(job, 0);
         self.job = job;
         self.completion.reset(@intCast(expected_done));
-        self.publish();
+        self.publish(self.nextEpoch(false), std.math.maxInt(u32));
         self.execute(job, 0);
+        self.completion.wait(self.io);
+    }
+
+    fn runShared(self: *WorkPool, job: Job, helpers: usize) void {
+        const old = CallerQos.elevate(self.fast_count);
+        defer if (old) |q| q.restore();
+        if (helpers == 0) return self.execute(job, 0);
+        const epoch = self.nextEpoch(true);
+        const closed = @as(u64, epoch) << 32;
+        self.job = job;
+        self.completion.reset(@intCast(helpers));
+        self.tickets.store(closed | helpers, .release);
+        self.publish(epoch, @intCast(helpers));
+        self.execute(job, 0);
+        // The caller drained the work. Revoke unclaimed lanes, so a worker
+        // that is still waking is not a barrier, and wait only for the rest.
+        const unclaimed: u32 = @truncate(self.tickets.swap(closed, .monotonic));
+        if (unclaimed == helpers) return;
+        for (0..unclaimed) |_| self.completion.finish(self.io);
         self.completion.wait(self.io);
     }
 
@@ -469,5 +526,37 @@ test "LPT reserves longest jobs for perflevel0 workers and applies 6+12 QoS" {
     for (batch.owners, 0..) |id, i| {
         try std.testing.expect(id < team.threadCount());
         if (i < team.fast_count) try std.testing.expectEqual(i, id);
+    }
+}
+
+test "shared jobs drain without absent workers and later jobs still reach every worker" {
+    const Batch = struct {
+        cursor: Atomic(usize) = .init(0),
+        hits: [5]Atomic(u32) = @splat(.init(0)),
+        owners: [8]usize = @splat(99),
+        fn drain(batch: *@This(), lane: usize, _: *WorkerCtx) void {
+            std.debug.assert(lane < 3);
+            while (true) {
+                const i = batch.cursor.fetchAdd(1, .monotonic);
+                if (i >= batch.hits.len) return;
+                _ = batch.hits[i].fetchAdd(1, .monotonic);
+            }
+        }
+        fn own(batch: *@This(), i: usize, wc: *WorkerCtx) void {
+            batch.owners[i] = wc.worker_id;
+        }
+    };
+    const team = try WorkPool.initWithArena(std.testing.allocator, std.testing.io, 8, 0);
+    defer team.deinit();
+    for (0..256) |round| {
+        var batch: Batch = .{};
+        // Alternate partial and full participation, including consecutive
+        // jobs where helpers may still be waking for an older epoch.
+        team.parallelShare(3, &batch, Batch.drain);
+        for (&batch.hits) |*hit| try std.testing.expectEqual(1, hit.load(.monotonic));
+        if (round % 16 == 0) {
+            team.parallelFor(batch.owners.len, &batch, Batch.own);
+            for (batch.owners, 0..) |owner, i| try std.testing.expectEqual(i, owner);
+        }
     }
 }

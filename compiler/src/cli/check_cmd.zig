@@ -396,44 +396,163 @@ pub fn loadPatched(input: Input, gpa: Allocator, io: Io, opts: workspace.LoadOpt
     defer gpa.free(names);
     names[0] = "std";
     @memcpy(names[1..], config.disabled_crates);
-    const lease = try pool.acquirePool(io, opts.jobs);
-    defer lease.release();
-    try @import("../sema/parallel_loader.zig").ensureShards(gpa, &ws, lease.pool.threadCount());
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const tmp = arena.allocator();
-    const results = try tmp.alloc(anyerror!?workspace.SourceFileRow, ws.files.len);
-    var patches = PatchTasks{ .ws = &ws, .names = names, .opts = opts, .results = results };
-    // Patches may shift module node indices. Keep the tables frozen until
-    // every worker has finished, then rebind edges in file order.
-    lease.pool.parallelForSteal(results.len, &patches, PatchTasks.work);
-    for (results, 0..) |result, i| {
-        if (try result) |next| try workspace.commitExpanded(&ws, gpa, tmp, i, next);
+    const cache = if (config.disabled_crates.len == 0) opts.transforms else null;
+    // Only rows that may change get a slot. The reservation leaves the large
+    // rows of unchanged files untouched.
+    var slots = try std.ArrayList(PatchSlot).initCapacity(tmp, ws.files.len);
+    var stale = try std.ArrayList(u32).initCapacity(tmp, ws.files.len);
+    if (cache) |c| {
+        try c.prepare(ws.files.len);
+        const files = ws.files.slice();
+        for (files.items(.path), 0..) |path, i| {
+            if (!std.mem.endsWith(u8, ws.interner.get(path), ".rs")) {
+                c.clear(i);
+                continue;
+            }
+            switch (c.reuse(i, files, opts)) {
+                .stale => {
+                    stale.appendAssumeCapacity(@intCast(slots.items.len));
+                    slots.appendAssumeCapacity(.{ .file = @intCast(i), .row = undefined });
+                },
+                .unchanged => {},
+                .patched => |row| slots.appendAssumeCapacity(.{ .file = @intCast(i), .row = row }),
+            }
+        }
+    } else for (0..ws.files.len) |i| {
+        stale.appendAssumeCapacity(@intCast(i));
+        slots.appendAssumeCapacity(.{ .file = @intCast(i), .row = undefined });
     }
+    // Reused results need no worker. Wake the pool only for new work.
+    if (stale.items.len != 0) {
+        const lease = try pool.acquirePool(io, opts.jobs);
+        defer lease.release();
+        try @import("../sema/parallel_loader.zig").ensureShards(gpa, &ws, lease.pool.threadCount());
+        var patches = PatchTasks{ .ws = &ws, .names = names, .opts = opts, .cache = cache, .stale = stale.items, .slots = slots.items };
+        // Patches may shift module node indices. Keep the tables frozen until
+        // every worker has finished, then rebind edges in file order.
+        lease.pool.parallelForSteal(stale.items.len, &patches, PatchTasks.work);
+    }
+    for (slots.items) |slot| {
+        if (try slot.row) |next| try workspace.commitExpanded(&ws, gpa, tmp, slot.file, next);
+    }
+    if (cache) |c| for (0..ws.files.len) |i| c.publish(&ws, i);
     return ws;
 }
 
 const pool = @import("../fast/work_pool.zig");
+const PatchSlot = struct { file: u32, row: anyerror!?workspace.SourceFileRow };
 const PatchTasks = struct {
     ws: *const workspace.Workspace,
     names: []const Bytes,
     opts: workspace.LoadOptions,
-    results: []anyerror!?workspace.SourceFileRow,
+    cache: ?*workspace.Transforms,
+    stale: []const u32,
+    slots: []PatchSlot,
 
-    fn work(self: *PatchTasks, i: usize, w: *pool.WorkerCtx) void {
-        self.results[i] = self.patch(self.ws.shards[w.worker_id].allocator(), i);
+    fn work(self: *PatchTasks, n: usize, w: *pool.WorkerCtx) void {
+        const slot = &self.slots[self.stale[n]];
+        slot.row = self.patch(self.ws.shards[w.worker_id].allocator(), slot.file);
     }
 
     fn patch(self: *PatchTasks, a: Allocator, i: usize) !?workspace.SourceFileRow {
         const row = self.ws.files.get(i);
-        if (!std.mem.endsWith(u8, self.ws.interner.get(row.path), ".rs")) return null;
-        const src = try lang.patchRust(a, row.src, &row.lexed, .{ .disabled_crates = self.names }) orelse return null;
-        var cfg = row.ast.cfg_env;
-        cfg.is_test = self.opts.include_tests;
-        if (cfg.features.len == 0) cfg.features = self.opts.features;
+        // Cached loads filtered other languages while probing.
+        if (self.cache == null and !std.mem.endsWith(u8, self.ws.interner.get(row.path), ".rs")) return null;
+        const config: lang.PatchConfig = .{ .disabled_crates = self.names };
+        if (self.cache) |c| return c.expand(i, &row, config, self.opts);
+        const src = try lang.patchRust(a, row.src, &row.lexed, config) orelse return null;
+        // Reparse with this load's cfg and module bindings.
+        const cfg = workspace.Transforms.reparseCfg(row.ast.cfg_env, self.opts);
         return try workspace.parseExpanded(a, row, src, cfg, self.ws.compute_content_hashes);
     }
 };
+
+test "watch transforms reuse patched and unmodified Rust without stale module sources or IDs" {
+    const t = std.testing;
+    const cas = @import("../cas.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const saved = heap_policy;
+    defer heap_policy = saved;
+    heap_policy = .disabled;
+    var cache: workspace.Transforms = .{};
+    defer cache.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "#[derive(Serialize)] struct Wire { value: u32 } mod leaf;" });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "lib.rs", t.allocator);
+    defer t.allocator.free(path);
+    const first = "pub fn value() -> u32 { 1 }";
+    const edited = "pub fn value() -> u32 { 2 }";
+    for ([_]Bytes{ first, first, edited, edited }, 0..) |text, i| {
+        if (i == 0 or i == 2) try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf.rs", .data = text });
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const policy: scripts.PatchPolicy = if (i == 3) .{ .disabled_crates = &.{"serde_derive"} } else .{};
+        var ws = try loadPatched(.{ .path = path }, a, t.io, .{ .jobs = 2, .compute_content_hashes = false, .transforms = &cache }, policy, null);
+        defer ws.deinit(a);
+        try t.expectEqual(([_]usize{ 0, 2, 1, 0 })[i], ws.transform_hits);
+        const root = ws.crates.items(.root_file)[0];
+        try t.expectEqual(i != 3, std.mem.find(u8, ws.files.items(.src)[root], "impl ::serde::Serialize for Wire") != null);
+        const items = ws.files.items(.ast)[root].rootItems();
+        const child = ws.lookupModFile(root, items[items.len - 1]) orelse return error.MissingChild;
+        try t.expectEqualStrings(text, ws.files.items(.src)[child]);
+        if (i != 3) for (ws.files.items(.src), ws.files.items(.content_id)) |src, id| {
+            try t.expectEqual(cas.hashDomain("blaze.src.v1", src), id);
+        };
+    }
+}
+
+test "watch transforms reparse a reused patch when the test cfg changes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const saved = heap_policy;
+    defer heap_policy = saved;
+    heap_policy = .disabled;
+    var cache: workspace.Transforms = .{};
+    defer cache.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "#[derive(Serialize)] struct Wire { value: u32 } #[cfg(not(test))] fn release_only() {}" });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "lib.rs", t.allocator);
+    defer t.allocator.free(path);
+    for ([_]bool{ false, true, true, false }, 0..) |include_tests, i| {
+        var ws = try loadPatched(.{ .path = path }, t.allocator, t.io, .{ .jobs = 1, .include_tests = include_tests, .transforms = &cache }, .{}, null);
+        defer ws.deinit(t.allocator);
+        try t.expectEqual(@as(usize, @intFromBool(i != 0)), ws.transform_hits);
+        try t.expectEqual(@as(u32, @intFromBool(include_tests)), ws.files.items(.ast)[0].cfg_disabled_nodes.count());
+    }
+}
+
+test "watch transforms keep malformed Rust contracts available for diagnostics after an edit" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const saved = heap_policy;
+    defer heap_policy = saved;
+    heap_policy = .disabled;
+    var cache: workspace.Transforms = .{};
+    defer cache.deinit();
+    const valid = "fn f(x:i64) requires(x >0) {}";
+    const invalid = "fn f(x:i64) requires(x > ) {}";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = valid });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "lib.rs", t.allocator);
+    defer t.allocator.free(path);
+    for (0..4) |i| {
+        if (i == 2) try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = invalid });
+        var ws = try loadPatched(.{ .path = path }, t.allocator, t.io, .{ .jobs = 1, .transforms = &cache }, .{}, null);
+        defer ws.deinit(t.allocator);
+        try t.expectEqual(i % 2, ws.transform_hits);
+        const row = ws.files.get(0);
+        if (i < 2) {
+            try t.expect(std.mem.find(u8, row.src, "requires") == null);
+        } else {
+            try t.expectEqualStrings(invalid, row.src);
+            try t.expectError(error.MalformedContract, lang.checkBlazeLangConstructs(t.allocator, row.src, &row.lexed));
+        }
+    }
+}
 
 test "os_fast no-cache retains registry heaps and refresh wins in either order" {
     const saved = heap_policy;

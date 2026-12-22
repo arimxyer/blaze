@@ -161,13 +161,13 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
         total += count;
         if (modified) |mask| mask[id] = true;
     }
-    if (n != 0) {
+    if (n != 0 and driver.worthDispatch(module, jobs[0..n])) {
         const errors = try scratch.alloc(?anyerror, team.?.threadCount());
         @memset(errors, null);
         var batch = Batch{ .output = .{ .child = allocator }, .module = module, .growth = growth, .eligible = eligible, .graphs = graphs, .errors = errors };
         try driver.dispatch(team.?, module, jobs[0..n], &batch, Batch.run);
         for (errors) |failure| if (failure) |err| return err;
-    }
+    } else for (jobs[0..n]) |id| try rewrite(allocator, scratch, module, id, growth[id], eligible, graphs);
     return total;
 }
 

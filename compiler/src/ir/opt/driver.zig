@@ -146,13 +146,28 @@ pub const OptimizeOptions = struct {
 };
 
 pub const chase = @import("../../fast/chase_lev.zig");
+// Dispatching publishes a job and can wake parked workers. That costs more
+// than the work of a lone job or a few small bodies.
+const serial_insts = 128;
+pub fn worthDispatch(mod: *const Module, order: []const usize) bool {
+    if (order.len < 2) return false;
+    var insts: usize = 0;
+    for (order) |i| {
+        insts += mod.functions.items[i].insts.len;
+        if (insts >= serial_insts) return true;
+    }
+    return false;
+}
+
 // Count common body sizes in one linear pass. Only outliers need a
 // comparison sort. Claim large jobs singly, then amortize the shared
 // cursor over groups of small bodies. Every claimed range is exclusive,
 // including the lookahead used to prefetch mutable SSA.
 pub fn dispatch(team: *work_pool.WorkPool, mod: *const Module, order: []const usize, ctx: anytype, comptime run: anytype) !void {
     const Batch = struct {
-        cursor: std.atomic.Value(usize) align(128) = .init(0),
+        // Keep the longest body on the calling core. Helpers can claim the
+        // rest without racing the caller for the first cache line.
+        cursor: std.atomic.Value(usize) align(128) = .init(1),
         jobs: []const usize,
         small: usize,
         module: *const Module,
@@ -163,13 +178,14 @@ pub fn dispatch(team: *work_pool.WorkPool, mod: *const Module, order: []const us
         }
 
         fn drive(self: *@This(), id: usize, _: *work_pool.WorkerCtx) void {
+            var start = if (id == 0) 0 else self.cursor.fetchAdd(1, .monotonic);
+            // A late lane must not pay for scratch it cannot use.
+            if (start >= self.jobs.len) return;
             var core: chase.CoreScratch = undefined;
             core.init(std.heap.smp_allocator);
             defer core.deinit();
             var width: usize = 1;
-            while (true) {
-                const start = self.cursor.fetchAdd(width, .monotonic);
-                if (start >= self.jobs.len) break;
+            while (start < self.jobs.len) : (start = self.cursor.fetchAdd(width, .monotonic)) {
                 const stop = @min(start + width, self.jobs.len);
                 for (start..stop) |k| {
                     if (k + 1 < stop) prefetch(&self.module.functions.items[self.jobs[k + 1]]);
@@ -199,7 +215,8 @@ pub fn dispatch(team: *work_pool.WorkPool, mod: *const Module, order: []const us
         jobs[end.*] = i;
     }
     std.mem.sortUnstable(usize, jobs[0..large], mod, Batch.larger);
-    team.parallelFor(team.threadCount(), &batch, Batch.drive);
+    // The caller drains any work that the helpers have not claimed.
+    team.parallelShare(order.len, &batch, Batch.drive);
 }
 
 // Keep the existing per-allocation stats when borrowing a scheduler lane.
@@ -254,12 +271,16 @@ pub fn runBatch(
             if (self.errors[id] != null) return;
             const f = &self.mod.functions.items[i];
             if (level) |mode| {
-                var meter = Meter{ .core = core, .stats = &self.stats[id] };
+                // Lane totals share cache lines. Count locally, then publish once
+                // so scratch allocations do not contend between workers.
+                var local: OptStats = .{};
+                var meter = Meter{ .core = core, .stats = &local };
                 const stats = optimizeFuncWithSlab(mode, self.output.allocator(), f, &meter, self.mod, self.layout_enabled) catch |err| {
                     self.errors[id] = err;
                     return;
                 };
-                mergeStats(&self.stats[id], stats);
+                mergeStats(&local, stats);
+                mergeStats(&self.stats[id], local);
             } else validateFuncWithScratch(core.allocator(), f, self.mod) catch |err| {
                 self.errors[id] = err;
             };
@@ -275,13 +296,16 @@ pub fn runBatch(
     }
     const order = indices[0..n];
     if (n == 0) return .{};
-    const lease = if (n >= 16 and pool_opt == null) work_pool.acquirePool(std.Io.Threaded.global_single_threaded.io(), jobs) catch |err| {
+    // An inlining round may change only a few large callers. The team is
+    // already available, so size the cleanup by work rather than headcount.
+    const parallel = (pool_opt != null or n >= 16) and worthDispatch(module, order);
+    const lease = if (parallel and pool_opt == null) work_pool.acquirePool(std.Io.Threaded.global_single_threaded.io(), jobs) catch |err| {
         if (level != null) return err;
         return error.OutOfMemory;
     } else null;
     defer if (lease) |owned| owned.release();
     const team = if (lease) |owned| owned.pool else pool_opt;
-    const lanes = if (n < 16) 1 else team.?.threadCount();
+    const lanes = if (parallel) team.?.threadCount() else 1;
     const errors = try allocator.alloc(?Failure, lanes);
     defer allocator.free(errors);
     @memset(errors, null);

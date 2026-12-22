@@ -18,6 +18,16 @@ const is_darwin_arm64 = builtin.os.tag == .macos and builtin.cpu.arch == .aarch6
 const is_posix = builtin.os.tag == .macos or builtin.os.tag == .linux;
 
 const x86 = @import("../codegen/x86_64.zig");
+const TestRunner = @import("test_env.zig").TestRunner;
+const runtime = @import("../sema/runtime_helpers/common.zig");
+const linux_x86 = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
+pub const incremental_supported = is_darwin_arm64 or linux_x86;
+pub const host_target = if (builtin.os.tag == .linux)
+    @tagName(builtin.cpu.arch) ++ "-unknown-linux-" ++ @tagName(builtin.abi)
+else
+    "aarch64-apple-darwin";
+const TestBackend = if (linux_x86) x86 else aarch64;
+
 pub fn linkX86(a: Allocator, x: *const x86.CompiledModule, entry: ssa.FnId, void_ret: bool, win: bool) ![]u8 {
     const elf = @import("../codegen/elf64.zig");
     var arena = std.heap.ArenaAllocator.init(a);
@@ -324,7 +334,8 @@ pub fn cmdBenchAccel(a: Allocator, io: Io, stdout: anytype) !void {
     const graph = inc.CallGraph{ .nodes = &.{.{ .fn_id = 0, .body_val_id = inc.hash(std.mem.asBytes(&code)) }}, .target_isa = .aarch64 };
     const Exec = struct {
         fn run(g: *sfi.GuestHandle, _: u32) !inc.Verdict {
-            return .{ .exit_code = (try sfi.invoke(g, 0, 0)).exit_code };
+            if ((try sfi.invoke(g, 0, 0)).value != 42) return error.SfiMismatch;
+            return .{};
         }
     };
     for (0..2) |i| {
@@ -337,39 +348,91 @@ pub fn cmdBenchAccel(a: Allocator, io: Io, stdout: anytype) !void {
 
 pub const IncTestStats = struct { timed_out: usize = 0, passed: usize = 0, failed: usize = 0, executed_tests: usize = 0, cache_hits: usize = 0, impure_forced: usize = 0, code_words: u32 = 0, elapsed_ns: u64 = 0 };
 const TestState = struct { duration_ms: f64 = 0, expect_panic: ?bool = null, status: enum { cached, ok, failed, timeout } = .cached };
+const TestOptions = struct {
+    argc: u64 = 0,
+    argv_ptr: u64 = 0,
+    timeout_ms: u32 = 5000,
+    emit_lines: bool = true,
+    cases: ?*std.ArrayList(reports.TestCase) = null,
+    links: ?*jit.JitArena.NativeLinks = null,
+};
+
 const LazySuite = struct {
-    argc: u64,
-    argv_ptr: u64,
+    opts: TestOptions,
     gpa: Allocator,
     module: *const ssa.Module,
     states: []TestState,
-    timeout_ms: u32,
     arena: ?jit.JitArena = null,
+    runner: ?TestRunner = null,
     words: u32 = 0,
-    fn execute(self: *@This(), id: u32) !inc.Verdict {
+    compiler_id: inc.Digest,
+
+    fn bodyDigest(self: *const LazySuite, id: u32) inc.Digest {
+        const f = &self.module.functions.items[id];
+        const expect_panic = self.states[id].expect_panic;
+        var h = std.crypto.hash.Blake3.init(.{});
+        if (expect_panic != null) {
+            h.update(&self.compiler_id);
+            h.update(std.mem.asBytes(&self.opts.timeout_ms));
+        }
+        h.update(std.mem.asBytes(&f.param_noalias_mask));
+        h.update(&.{ f.param_count, @backingInt(f.ret_type), if (expect_panic) |p| @intFromBool(p) else 2 });
+        inline for (.{ f.param_types[0..f.param_count], f.call_args.items, f.phi_incomings.items, f.blocks.items, f.block_preds.items }) |col| {
+            h.update(std.mem.asBytes(&@as(u64, col.len)));
+            h.update(std.mem.sliceAsBytes(col));
+        }
+        // Normalize ASLR-dependent panic pointers and hash strings by content.
+        h.update(std.mem.asBytes(&@as(u64, f.insts.len)));
+        for (f.insts.items(.op), f.insts.items(.ty), f.insts.items(.lhs), f.insts.items(.rhs), f.insts.items(.aux), 0..) |op, ty, lv, rv, aux, i| {
+            h.update(&.{ @backingInt(op), @backingInt(ty) });
+            h.update(std.mem.asBytes(&aux));
+            if (op == .const_u64 and ty == .ptr and f.constValueAt(i) == @intFromPtr(&jit.blazeTestPanicUnwind)) {
+                h.update("BZ_PANIC");
+            } else if (op == .str_ptr) {
+                h.update(std.mem.asBytes(&rv));
+                h.update(self.module.rodata.items[lv..][0..rv]);
+            } else {
+                h.update(std.mem.asBytes(&lv));
+                h.update(std.mem.asBytes(&rv));
+            }
+        }
+        var digest: inc.Digest = undefined;
+        h.final(&digest);
+        return digest;
+    }
+
+    fn execute(self: *@This(), id: u32, more: bool) !inc.Verdict {
         if (self.arena == null) {
-            var code = try aarch64.compileModule(self.gpa, self.module, .native);
+            var code = try TestBackend.compileModule(self.gpa, self.module, .native);
             defer code.deinit(self.gpa);
-            self.arena = try jit.JitArena.load(self.gpa, &code);
-            std.mem.writeInt(u64, self.arena.?.globals[0..8], self.argc, .little);
-            std.mem.writeInt(u64, self.arena.?.globals[8..16], self.argv_ptr, .little);
-            self.words = code.code_words;
+            // A missing symbol borrows its spelling from the compiled image.
+            self.arena = if (self.opts.links) |links|
+                links.load(self.gpa, &code) catch |err| return @import("test_env.zig").linkError(links, err)
+            else
+                try jit.JitArena.loadNamed(self.gpa, &code, self.module);
+            std.mem.writeInt(u64, self.arena.?.globals[0..8], self.opts.argc, .little);
+            std.mem.writeInt(u64, self.arena.?.globals[8..16], self.opts.argv_ptr, .little);
+            self.words = if (linux_x86) std.math.divCeil(u32, code.code_len, 4) catch unreachable else code.code_words;
+            self.runner = .{ .arena = &self.arena.?, .timeout_ms = self.opts.timeout_ms };
         }
         const state = &self.states[id];
         const start = inc.now();
-        const outcome = try self.arena.?.callTestWithTimeout(id, self.timeout_ms);
+        const outcome = try self.runner.?.run(id, state.expect_panic.?, more);
         state.duration_ms = @as(f64, @floatFromInt(inc.now() - start)) / 1e6;
-        state.status = if (outcome == .timed_out) .timeout else if (if (state.expect_panic.?) outcome == .panicked else outcome == .passed) .ok else .failed;
+        state.status = switch (outcome) {
+            .pass => .ok,
+            .fail => .failed,
+            .timeout => .timeout,
+            .ignored => unreachable,
+        };
         return .{ .exit_code = @intFromBool(state.status != .ok) };
     }
 };
 
-pub fn runIncrementalTests(gpa: Allocator, io: Io, stdout: anytype, module: *const ssa.Module, tests: []const lower.LoweredTest, cache_path: []const u8, timeout_ms: u32, panic_addr: u64, ignored: *usize) !IncTestStats {
-    return runIncrementalTestsWithCases(gpa, io, stdout, module, tests, cache_path, timeout_ms, panic_addr, ignored, true, null, 0, 0);
-}
-
-pub fn runIncrementalTestsWithCases(gpa: Allocator, io: Io, stdout: anytype, module: *const ssa.Module, tests: []const lower.LoweredTest, cache_path: []const u8, timeout_ms: u32, panic_addr: u64, ignored: *usize, emit_lines: bool, cases_out: ?*std.ArrayList(reports.TestCase), argc: u64, argv_ptr: u64) !IncTestStats {
-    if (comptime !is_darwin_arm64) return error.UnsupportedPlatform;
+pub fn runIncrementalTests(gpa: Allocator, io: Io, stdout: anytype, module: *const ssa.Module, tests: []const lower.LoweredTest, cache_path: []const u8, ignored: *usize, opts: TestOptions) !IncTestStats {
+    if (comptime !incremental_supported) return error.UnsupportedPlatform;
+    const panic_addr = @intFromPtr(&jit.blazeTestPanicUnwind);
+    const compiler_id = try @import("../store/artifact_cache.zig").compilerId(io);
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -381,14 +444,7 @@ pub fn runIncrementalTestsWithCases(gpa: Allocator, io: Io, stdout: anytype, mod
         if (!t.ignored) try ids.append(a, t.fn_id);
     }
     const nodes = try a.alloc(inc.FnNode, states.len);
-    for (module.functions.items, nodes, states, 0..) |*f, *node, state, id| {
-        var h = std.crypto.hash.Blake3.init(.{});
-        h.update(&.{ f.param_count, @backingInt(f.ret_type), if (state.expect_panic) |p| @intFromBool(p) else 2 });
-        // Hash per-instruction with ASLR-normalized panic_addr and content-addressed str_ptr.
-        inline for (.{ f.param_types[0..f.param_count], f.call_args.items, f.phi_incomings.items, f.blocks.items, f.block_preds.items }) |col| {
-            h.update(std.mem.asBytes(&@as(u64, col.len)));
-            h.update(std.mem.sliceAsBytes(col));
-        }
+    for (module.functions.items, nodes, 0..) |*f, *node, id| {
         var cap: inc.Cap = .{};
         for ([_][]const u8{ "__blaze_env_", "__blaze_fs_", "__blaze_file_", "__blaze_fd_", "__blaze_spawn_", "__blaze_wait_", "__blaze_args_", "__blaze_thread_" }) |prefix| {
             if (std.mem.startsWith(u8, f.name, prefix)) {
@@ -399,31 +455,24 @@ pub fn runIncrementalTestsWithCases(gpa: Allocator, io: Io, stdout: anytype, mod
         var calls: std.ArrayList(u32) = .empty;
         const f_ops = f.insts.items(.op);
         const f_tys = f.insts.items(.ty);
-        const f_lhs = f.insts.items(.lhs);
-        const f_rhs = f.insts.items(.rhs);
-        const f_aux = f.insts.items(.aux);
-        h.update(std.mem.asBytes(&@as(u64, f_ops.len)));
-        for (f_ops, f_tys, f_lhs, f_rhs, f_aux, 0..) |op, ty, lv, rv, aux, i| {
-            h.update(&.{ @backingInt(op), @backingInt(ty) });
-            h.update(std.mem.asBytes(&aux));
-            if (op == .const_u64 and panic_addr != 0 and f.constValueAt(i) == panic_addr) {
-                h.update("BLAZE_PANIC_ADDR");
-            } else if (op == .str_ptr) {
-                h.update(std.mem.asBytes(&rv));
-                h.update(module.rodata.items[lv..][0..rv]);
-            } else {
-                h.update(std.mem.asBytes(&lv));
-                h.update(std.mem.asBytes(&rv));
-            }
+        for (f_ops, f.insts.items(.lhs), f.insts.items(.rhs), f.insts.items(.aux)) |op, lv, rv, aux| {
             switch (op) {
                 .call, .fn_ptr => try calls.append(a, aux),
-                .global_addr => cap.env_read = true,
+                // Only private allocator storage is reset independently in
+                // every test child. Process args, statics and TLS force a run.
+                .global_addr => switch (lv) {
+                    runtime.ALLOC_GLOBAL_CLASSES_OFF, runtime.ALLOC_BUMP_CUR_OFF, runtime.ALLOC_BUMP_END_OFF => {},
+                    else => cap.env_read = true,
+                },
                 .extern_addr => cap.unknown_io = true,
-                .call_indirect => if (panic_addr == 0 or f_ops[aux] != .const_u64 or f.constValueAt(aux) != panic_addr) {
+                .call_indirect => if (f_ops[aux] != .const_u64 or f_tys[aux] != .ptr or f.constValueAt(aux) != panic_addr) {
                     cap.unknown_io = true;
                 },
                 .syscall => switch (aux) {
-                    197, 73, 1 => {},
+                    197, 73 => {},
+                    1 => if (rv != 1) {
+                        cap.unknown_io = true;
+                    },
                     3, 5, 6, 338, 339, 340, 344 => cap.fs_read = true,
                     116, 93 => cap.clock = true,
                     500 => cap.random = true,
@@ -441,17 +490,17 @@ pub fn runIncrementalTestsWithCases(gpa: Allocator, io: Io, stdout: anytype, mod
             n += 1;
         };
         node.* = .{ .fn_id = @intCast(id), .callees = calls.items[0..n], .capability_mask = cap, .body_val_id = undefined };
-        h.final(&node.body_val_id);
     }
     const path = try a.dupeSentinel(u8, cache_path, 0);
     var engine = inc.IncrementalExecEngine.init(gpa);
     defer engine.deinit();
-    engine.store.reloadMapped(path.ptr) catch |err| if (err != error.OpenFailed) return err;
+    engine.store.reloadMapped(path.ptr) catch |err| if (err != error.FileNotFound) return err;
     var inputs = inc.CapInputs.init(gpa);
     defer inputs.deinit();
-    var ctx: LazySuite = .{ .gpa = gpa, .module = module, .states = states, .argc = argc, .argv_ptr = argv_ptr, .timeout_ms = timeout_ms };
+    var ctx: LazySuite = .{ .gpa = gpa, .module = module, .states = states, .opts = opts, .compiler_id = compiler_id };
     defer if (ctx.arena) |*arena| arena.deinit();
-    const report = try engine.runSuite(.{ .nodes = nodes, .target_isa = .aarch64 }, &inputs, ids.items, &ctx, LazySuite.execute);
+    defer if (ctx.runner) |*runner| runner.deinit();
+    const report = try engine.runSuiteWithBody(.{ .nodes = nodes, .target_isa = if (linux_x86) .x86_64 else .aarch64 }, &inputs, ids.items, &ctx, LazySuite.bodyDigest, LazySuite.execute);
     defer report.deinit(gpa);
     var stats: IncTestStats = .{ .executed_tests = report.executed_tests, .cache_hits = report.cache_hits, .impure_forced = report.impure_forced, .elapsed_ns = report.elapsed_ns, .code_words = ctx.words };
     for (tests) |t| {
@@ -464,7 +513,7 @@ pub fn runIncrementalTestsWithCases(gpa: Allocator, io: Io, stdout: anytype, mod
             .timeout => "TIMEOUT",
         };
         if (!t.ignored and status == .timeout) stats.timed_out += 1;
-        if (cases_out) |cases| try cases.append(gpa, .{
+        if (opts.cases) |cases| try cases.append(gpa, .{
             .name = t.name,
             .status = if (t.ignored) .ignored else switch (status) {
                 .cached, .ok => .pass,
@@ -474,16 +523,9 @@ pub fn runIncrementalTestsWithCases(gpa: Allocator, io: Io, stdout: anytype, mod
             .duration_ms = states[t.fn_id].duration_ms,
             .detail = if (!t.ignored and status == .cached) "cached" else null,
         });
-        if (emit_lines) try stdout.print("test {s} ... {s}\n", .{ t.name, label });
+        if (opts.emit_lines) try stdout.print("test {s} ... {s}\n", .{ t.name, label });
     }
-    if (report.executed_tests > 0) {
-        // runSuite treats every stored verdict as success. Persist only passes.
-        var rejected: std.ArrayList(inc.Digest) = .empty;
-        var it = engine.store.vs.iterator();
-        while (it.next()) |v| if (v.value_ptr.exit_code != 0) {
-            try rejected.append(a, v.key_ptr.*);
-        };
-        for (rejected.items) |key| _ = engine.store.vs.remove(key);
+    if (engine.store.vs.count() != 0) {
         try ensureParentDir(io, cache_path);
         try engine.store.saveAtomic(path.ptr);
     }
@@ -508,7 +550,7 @@ const Fixture = struct {
     fn compile(f: *Fixture, src: []const u8, tests: bool) !lower.LoweredModule {
         const a = f.arena.allocator();
         try f.tmp.dir.writeFile(io, .{ .sub_path = "main.bl", .data = src });
-        var ws = try main.workspace.Workspace.loadFromPathWithOptions(a, io, try f.path("main.bl"), .{ .include_tests = tests });
+        var ws = try main.workspace.Workspace.loadFromPathWithOptions(a, io, try f.path("main.bl"), .{ .include_tests = tests, .target = host_target });
         var res = try main.resolve.resolveWorkspace(a, &ws);
         var tc = try main.typeck.checkWorkspace(a, &ws, &res);
         var result = try lower.lowerWorkspace(a, &ws, &res, &tc, .{ .mode = .native, .emit_macho_entry = false, .test_mode = tests, .test_panic_addr = @intFromPtr(&main.jit.blazeTestPanicUnwind) });
@@ -570,7 +612,7 @@ test "Win64 arithmetic and loop images disassemble" {
     }
 }
 test "incremental .bl cold warm and selective edit" {
-    if (comptime !is_darwin_arm64) return error.SkipZigTest;
+    if (comptime !incremental_supported) return error.SkipZigTest;
     var f = Fixture.init();
     defer f.deinit();
     var out: Io.Writer.Allocating = .init(f.arena.allocator());
@@ -578,12 +620,13 @@ test "incremental .bl cold warm and selective edit" {
     for ([_]usize{ 0, 2, 1 }) |hits| {
         const l = try f.compile(if (hits == 1) "#[test] fn a() -> i32 { 2 } #[test] fn b() {}" else "#[test] fn a() -> i32 { 1 } #[test] fn b() {}", true);
         var ignored: usize = 0;
-        const r = try runIncrementalTests(std.testing.allocator, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, 5000, @intFromPtr(&main.jit.blazeTestPanicUnwind), &ignored);
+        const r = try runIncrementalTests(std.testing.allocator, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, &ignored, .{});
         try std.testing.expect(r.passed == 2 and r.cache_hits == hits and r.executed_tests == 2 - hits);
         const before = out.written().len;
         var cases: std.ArrayList(reports.TestCase) = .empty;
         defer cases.deinit(std.testing.allocator);
-        _ = try runIncrementalTestsWithCases(std.testing.allocator, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, 5000, @intFromPtr(&main.jit.blazeTestPanicUnwind), &ignored, false, &cases, 0, 0);
+        const warm = try runIncrementalTests(std.testing.allocator, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, &ignored, .{ .emit_lines = false, .cases = &cases });
+        try std.testing.expectEqual(0, warm.code_words);
         try std.testing.expectEqual(before, out.written().len);
         try std.testing.expectEqual(2, cases.items.len);
         for (cases.items) |case| {
@@ -758,7 +801,7 @@ pub fn useProcessTestArgs(gpa: Allocator, out: *lower.LoweredModule, tc: *main.t
 }
 
 test "incremental globals and filesystem always execute with real argv and envp" {
-    if (comptime !is_darwin_arm64) return error.SkipZigTest;
+    if (comptime !incremental_supported) return error.SkipZigTest;
     var f = Fixture.init();
     defer f.deinit();
     const l = try f.compile(
@@ -771,7 +814,7 @@ test "incremental globals and filesystem always execute with real argv and envp"
     var out: Io.Writer.Allocating = .init(f.arena.allocator());
     var ignored: usize = 0;
     for (0..2) |_| {
-        const r = try runIncrementalTestsWithCases(std.testing.allocator, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, 5000, @intFromPtr(&jit.blazeTestPanicUnwind), &ignored, false, null, 2, @intFromPtr(&argv));
+        const r = try runIncrementalTests(std.testing.allocator, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, &ignored, .{ .emit_lines = false, .argc = 2, .argv_ptr = @intFromPtr(&argv) });
         try std.testing.expectEqual(3, r.passed);
         try std.testing.expectEqual(3, r.impure_forced);
         try std.testing.expectEqual(0, r.cache_hits);
@@ -779,7 +822,7 @@ test "incremental globals and filesystem always execute with real argv and envp"
 }
 
 test "Result test entries propagate Err in ordinary and incremental JIT" {
-    if (comptime !is_darwin_arm64) return error.SkipZigTest;
+    if (comptime !incremental_supported) return error.SkipZigTest;
     var f = Fixture.init();
     defer f.deinit();
     const l = try f.compile(
@@ -787,7 +830,7 @@ test "Result test entries propagate Err in ordinary and incremental JIT" {
         \\#[test] fn err() -> Result<(), i32> { Err(7) }
     , true);
     const a = std.testing.allocator;
-    var code = try aarch64.compileModule(a, &l.module, .native);
+    var code = try TestBackend.compileModule(a, &l.module, .native);
     defer code.deinit(a);
     var arena = try jit.JitArena.load(a, &code);
     defer arena.deinit();
@@ -803,15 +846,16 @@ test "Result test entries propagate Err in ordinary and incremental JIT" {
     const path = try f.path("result.bxec");
     var out: Io.Writer.Allocating = .init(f.arena.allocator());
     var ignored: usize = 0;
-    for (0..2) |_| {
-        const r = try runIncrementalTests(a, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, 5000, @intFromPtr(&jit.blazeTestPanicUnwind), &ignored);
+    for (0..2) |i| {
+        const r = try runIncrementalTests(a, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, &ignored, .{});
+        try std.testing.expectEqual(i, r.cache_hits);
         try std.testing.expectEqual(1, r.passed);
         try std.testing.expectEqual(1, r.failed);
     }
 }
 
 test "incremental direct global_addr and fs syscall require execution without helper names" {
-    if (comptime !is_darwin_arm64) return error.SkipZigTest;
+    if (comptime !incremental_supported) return error.SkipZigTest;
     var f = Fixture.init();
     defer f.deinit();
     const a = f.arena.allocator();
@@ -835,9 +879,64 @@ test "incremental direct global_addr and fs syscall require execution without he
     var out: Io.Writer.Allocating = .init(a);
     var ignored: usize = 0;
     for (0..2) |_| {
-        const r = try runIncrementalTests(std.testing.allocator, std.testing.io, &out.writer, &m, &tests, path, 5000, 0, &ignored);
+        const r = try runIncrementalTests(std.testing.allocator, std.testing.io, &out.writer, &m, &tests, path, &ignored, .{});
         try std.testing.expectEqual(2, r.passed);
         try std.testing.expectEqual(2, r.impure_forced);
         try std.testing.expectEqual(0, r.cache_hits);
     }
+    try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "direct.bxec", .data = "corrupt" });
+    try std.testing.expectError(error.IntegrityMismatch, runIncrementalTests(std.testing.allocator, std.testing.io, &out.writer, &m, &tests, path, &ignored, .{}));
+}
+
+test "a prepared test waits for its turn and leaves no process behind" {
+    if (comptime !incremental_supported) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.PipeFailed;
+    defer _ = std.c.close(fds[0]);
+    errdefer if (fds[1] >= 0) {
+        _ = std.c.close(fds[1]);
+    };
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    for ([_][]const u8{ "hang", "quick" }, 0..) |name, i| {
+        var b = try ssa.SsaBuilder.init(a, name, &.{}, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const one = try b.constU64(1);
+        const text = try b.strPtr(try m.addRodata(a, name[0..1]), 1);
+        const write = if (linux_x86) @backingInt(std.os.linux.syscalls.X64.write) else 4;
+        _ = try b.syscall(write, &.{ try b.constU64(@intCast(fds[1])), text, one });
+        if (i == 0) {
+            const body = try b.createBlock();
+            const done = try b.createBlock();
+            try b.jump(body);
+            b.switchToBlock(body);
+            try b.branch(try b.cmp(.cmp_eq, one, one), body, done);
+            b.switchToBlock(done);
+        }
+        try b.ret(null);
+        _ = try m.addFunction(a, try b.finish());
+    }
+    var code = try TestBackend.compileModule(a, &m, .native);
+    defer code.deinit(a);
+    var arena = try jit.JitArena.loadNamed(a, &code, &m);
+    defer arena.deinit();
+    var runner: TestRunner = .{ .arena = &arena, .timeout_ms = 200 };
+    defer runner.deinit();
+    // The second child exists during the first one's whole deadline. Its own
+    // deadline must not start before its turn.
+    try std.testing.expectEqual(.timeout, try runner.run(0, false, true));
+    try std.testing.expectEqual(.pass, try runner.run(1, false, true));
+    try std.testing.expectEqual(.fail, try runner.run(1, true, true));
+    const unused = (runner.spare orelse return error.MissingSpare).pid;
+    runner.deinit();
+    try std.testing.expectEqual(-1, std.c.waitpid(unused, null, 0));
+    // All children are gone. A missing write must fail, not block the suite.
+    _ = std.c.close(fds[1]);
+    fds[1] = -1;
+    var output: [8]u8 = undefined;
+    const n = std.c.read(fds[0], &output, output.len);
+    try std.testing.expect(n >= 0);
+    try std.testing.expectEqualStrings("hqq", output[0..@intCast(n)]);
 }
