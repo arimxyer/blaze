@@ -372,6 +372,39 @@ const Lower = struct {
         // r11 may hold an indirect target throughout argument shuffling.
         try common.emitParallelMoves(c.tmp, moves, @backingInt(Reg.rax), c);
     }
+    fn emitSyscall(c: *Lower, number: u32, args: []const ssa.ValueId) CodegenError!void {
+        const runtime = @import("../sema/runtime_helpers/common.zig");
+        const Linux = std.os.linux.syscalls.X64;
+        // SSA runtime calls use Darwin numbers. Match their signatures too:
+        // Darwin exit(status) and native Linux write(fd, buf, len) both use 1.
+        var nr = number;
+        if (c.mode == .native) switch (number) {
+            runtime.DARWIN_SYS_EXIT => if (args.len == 1) {
+                nr = @backingInt(Linux.exit_group);
+            },
+            // A Darwin open(path, flags, mode) would invoke Linux fstat(fd, stat).
+            runtime.DARWIN_SYS_OPEN => if (args.len == 3) return error.UnsupportedOp,
+            // Linux lstat(path, stat) shares Darwin's close(fd) number.
+            runtime.DARWIN_SYS_CLOSE => if (args.len == 1) {
+                nr = @backingInt(Linux.close);
+            },
+            runtime.DARWIN_SYS_MMAP => if (args.len == 6) {
+                // The runtime maps private, anonymous pages. Do not pass other
+                // Darwin flag combinations to Linux with a different meaning.
+                const flags = args[3];
+                if (c.f.insts.items(.op)[flags] != .const_u64 or c.f.constValueAt(flags) != runtime.MAP_PRIVATE_ANON)
+                    return error.UnsupportedOp;
+                try enc.movImm32(c.b, c.a, .r10, 0x22); // Linux MAP_PRIVATE | MAP_ANONYMOUS
+                nr = @backingInt(Linux.mmap);
+            },
+            runtime.DARWIN_SYS_MUNMAP => if (args.len == 2) {
+                nr = @backingInt(Linux.munmap);
+            },
+            else => {},
+        };
+        try enc.movImm32(c.b, c.a, .rax, nr);
+        try enc.syscall(c.b, c.a);
+    }
     fn finish(c: *Lower) !void {
         for (c.saves, 0..) |r, j| try enc.loadRsp64(c.b, c.a, @fromBackingInt(@intCast(r)), @intCast(c.save_offset + j * 8));
         if (c.alignment > 16) try enc.movReg64(c.b, c.a, .rsp, .rbp) else if (c.frame != 0) try enc.addImm64(c.b, c.a, .rsp, c.frame);
@@ -515,8 +548,7 @@ const Lower = struct {
                         }
                         try c.parallel(moves[0..@min(regs.len, args.len)]);
                         if (x.op == .syscall) {
-                            try enc.movImm32(b, a, .rax, x.aux);
-                            try enc.syscall(b, a);
+                            try c.emitSyscall(x.aux, args);
                         } else if (x.op == .call_indirect) {
                             try enc.callReg64(b, a, .r11);
                         } else {

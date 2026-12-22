@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+pub const apple_jit = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
 
 pub inline fn now() u64 {
     if (@import("builtin").os.tag == .macos) {

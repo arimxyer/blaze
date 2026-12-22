@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const apple_jit = @import("platform.zig").apple_jit;
 pub const ldnp = @import("ldnp_branchless_sme2.zig");
 pub const ptr32 = @import("ptr32_soa.zig");
 
@@ -33,6 +34,7 @@ test "AArch64 instruction words" {
 }
 
 test "Apple Silicon hardware features" {
+    if (!apple_jit) return error.SkipZigTest;
     const h = ldnp.probeHwFeatures();
     print("\nApple Silicon  L1D {d} B  L1I {d} B  line {d} B\n", .{
         h.l1d_bytes, h.l1i_bytes, h.cacheline_bytes,
@@ -49,6 +51,7 @@ test "Apple Silicon hardware features" {
 }
 
 test "MAP_JIT kernels on offset slices and chunk boundaries" {
+    if (!apple_jit) return error.SkipZigTest;
     const s = try ldnp.KernelSuite.init();
     defer s.deinit();
 
@@ -101,6 +104,7 @@ test "MAP_JIT kernels on offset slices and chunk boundaries" {
 }
 
 test "32 MiB streaming and 64 KiB hot table after 16 MiB scan" {
+    if (!apple_jit) return error.SkipZigTest;
     const s = try ldnp.KernelSuite.init();
     defer s.deinit();
     const r = try ldnp.benchmarkStreamingAndL1D(alloc, s);
@@ -163,6 +167,7 @@ fn measureSearch(s: ldnp.KernelSuite, rng: std.Random) !Timing {
 }
 
 test "CSEL binary search and predicated filter" {
+    if (!apple_jit) return error.SkipZigTest;
     const s = try ldnp.KernelSuite.init();
     defer s.deinit();
     var prng = std.Random.DefaultPrng.init(43);
@@ -200,6 +205,7 @@ test "CSEL binary search and predicated filter" {
 }
 
 test "four-accumulator UDOT.4S on two 16 MiB vectors" {
+    if (!apple_jit) return error.SkipZigTest;
     const s = try ldnp.KernelSuite.init();
     defer s.deinit();
     if (!s.has_dotprod) return error.SkipZigTest;

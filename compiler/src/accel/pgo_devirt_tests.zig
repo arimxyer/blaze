@@ -20,6 +20,7 @@ fn entry(engine: *Engine, id: u32) usize {
 }
 
 test "Tier-0 counts first-target hits and retains a balanced polymorphic site" {
+    if (!Engine.supported) return error.SkipZigTest;
     const engine = try Engine.init(allocator, 2, .{ .hot_threshold = 100 });
     defer engine.deinit();
     const add = pgo.DynVTable{ .call = try engine.emitJitCallee(.add_const) };
@@ -42,10 +43,10 @@ test "Tier-0 counts first-target hits and retains a balanced polymorphic site" {
     try equal(before, entry(engine, 1));
     try equal(0, slot.tier);
     try equal(0, engine.profiles[0].total_hits);
+}
 
-    var boundary = slot.*;
-    boundary.total_hits = 4_000_000_000;
-    boundary.mono_hits = 3_800_000_000;
+test "monomorphic promotion threshold uses wide counters at 95 percent" {
+    var boundary = pgo.DynProfileSlot{ .callsite_id = 0, .total_hits = 4_000_000_000, .mono_hits = 3_800_000_000 };
     try equal(950, boundary.monoRatioPermille());
     try expect(boundary.isMonomorphicHot(100));
     boundary.mono_hits -= 1;
@@ -77,6 +78,7 @@ fn checkCalls(addr: usize, expected: ?usize) !void {
 }
 
 test "96 percent mono publishes direct BL and inlined loops" {
+    if (!Engine.supported) return error.SkipZigTest;
     const engine = try Engine.init(allocator, 2, .{ .hot_threshold = 100 });
     defer engine.deinit();
     const xor = pgo.DynVTable{ .call = try engine.emitJitCallee(.xor_mul) };
@@ -101,6 +103,7 @@ test "96 percent mono publishes direct BL and inlined loops" {
 }
 
 test "guard misses dispatch the alternate target per iteration and retain the fast path" {
+    if (!Engine.supported) return error.SkipZigTest;
     const engine = try Engine.init(allocator, 2, .{ .hot_threshold = 100 });
     defer engine.deinit();
     const add = pgo.DynVTable{ .call = try engine.emitJitCallee(.add_const) };
@@ -122,6 +125,7 @@ test "guard misses dispatch the alternate target per iteration and retain the fa
 }
 
 test "live dispatch throughput across all three tiers" {
+    if (!Engine.supported) return error.SkipZigTest;
     const engine = try Engine.init(allocator, 3, .{ .hot_threshold = 100 });
     defer engine.deinit();
     const add = pgo.DynVTable{ .call = try engine.emitJitCallee(.add_const) };
@@ -155,6 +159,7 @@ fn subtract(acc: u64, state: u64) callconv(.c) u64 {
 }
 
 test "opaque C target retains guarded call semantics when inlining is requested" {
+    if (!Engine.supported) return error.SkipZigTest;
     const engine = try Engine.init(allocator, 1, .{ .hot_threshold = 2 });
     defer engine.deinit();
     const opaque_table = pgo.DynVTable{ .call = &subtract };

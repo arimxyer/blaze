@@ -1,4 +1,4 @@
-const supported = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
+const supported = @import("platform.zig").apple_jit;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
@@ -259,6 +259,7 @@ pub fn dotProdScalar(a: [*]const u8, b: [*]const u8, n: usize) callconv(.c) u64 
     return sum;
 }
 test "live kernels" {
+    if (!supported) return error.SkipZigTest;
     const s = try KernelSuite.init();
     defer s.deinit();
     var a = @as([193]u8, @splat(255));
@@ -445,6 +446,7 @@ test "instruction words" {
     try eq(0x6e248c00, E.cmeq16b(0, 0, 4));
 }
 test "benchmark workloads" {
+    if (!supported) return error.SkipZigTest;
     const s = try KernelSuite.init();
     defer s.deinit();
     const alloc = std.testing.allocator;

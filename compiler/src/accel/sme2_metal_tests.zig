@@ -1,4 +1,5 @@
 const std = @import("std");
+const apple_jit = @import("platform.zig").apple_jit;
 const sme = @import("sme2_512bit.zig");
 const metal = @import("metal_zerocopy.zig");
 const testing = std.testing;
@@ -8,12 +9,14 @@ const mib = 1024 * 1024;
 const now = @import("platform.zig").now;
 
 test "M5 Max streaming vector length" {
+    if (!apple_jit) return error.SkipZigTest;
     try testing.expect(sme.hasSme2());
     try testing.expectEqual(@as(usize, 2), try sme.memchr("abcabc", 'c'));
     try testing.expectEqual(@as(usize, 64), sme.probeSvlBytes());
 }
 
 test "memchr across every alignment, length, and first match" {
+    if (!apple_jit) return error.SkipZigTest;
     var kernel = try sme.emitSme2Memchr256();
     defer kernel.deinit();
     var storage: [576]u8 align(64) = undefined;
@@ -42,6 +45,7 @@ test "memchr across every alignment, length, and first match" {
 }
 
 test "memchr reduction rejects disjoint nonzero differences and preserves vector order" {
+    if (!apple_jit) return error.SkipZigTest;
     var kernel = try sme.emitSme2Memchr256();
     defer kernel.deinit();
     var data: [2 * 8192 + 257]u8 = undefined;
@@ -58,6 +62,7 @@ test "memchr reduction rejects disjoint nonzero differences and preserves vector
 }
 
 test "byte classes across all values, alignments and tails" {
+    if (!apple_jit) return error.SkipZigTest;
     var kernel = try sme.emitSme2ByteClassScan();
     defer kernel.deinit();
     var input: [576]u8 align(64) = undefined;
@@ -107,6 +112,7 @@ fn report(name: []const u8, len: usize, scalar: f64, neon: f64, stream: f64) voi
 }
 
 test "streaming vs NEON and scalar" {
+    if (!apple_jit) return error.SkipZigTest;
     var search = try sme.emitSme2Memchr256();
     defer search.deinit();
     var classify = try sme.emitSme2ByteClassScan();
@@ -140,6 +146,7 @@ fn gpuReport(name: []const u8, m: anytype) void {
 }
 
 test "Metal shared buffers vs CPU, partial groups and 64 MiB" {
+    if (!apple_jit) return error.SkipZigTest;
     var ctx = try metal.MetalContext.init();
     defer ctx.deinit();
     try testing.expect(ctx.device_name.len > 0);

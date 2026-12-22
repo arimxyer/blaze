@@ -12,16 +12,33 @@ const DARWIN_SYS_FCNTL = @import("common.zig").DARWIN_SYS_FCNTL;
 const ValueId = @import("common.zig").ValueId;
 const enter = @import("common.zig").enter;
 
+pub const FileAbi = enum {
+    darwin,
+    linux_x86_64,
+
+    pub fn forTarget(cfg: *const @import("../../front/macro/mod.zig").CfgEnv) FileAbi {
+        if (std.mem.eql(u8, cfg.target_os, "linux") and std.mem.eql(u8, cfg.target_arch, "x86_64")) return .linux_x86_64;
+        return .darwin;
+    }
+
+    const Flags = struct { append: u64, truncate: u64, create: u64, exclusive: u64, cloexec: u64 };
+
+    pub fn flags(abi: FileAbi) Flags {
+        return switch (abi) {
+            .darwin => .{ .append = 0x8, .truncate = 0x400, .create = 0x200, .exclusive = 0x800, .cloexec = 0x1000000 },
+            .linux_x86_64 => .{ .append = 0o2000, .truncate = 0o1000, .create = 0o100, .exclusive = 0o200, .cloexec = 0o2000000 },
+        };
+    }
+};
+
 pub fn ioErr(b: *SsaBuilder, out: ValueId, errno: ValueId) !void {
     try b.store64(out, try b.constU64(1), 0);
     try b.store64(out, errno, 8);
     try b.ret(null);
 }
 
-/// Leave the builder in the success block, with ownership of the descriptor.
-pub fn openPath(b: *SsaBuilder, out: ValueId, access: ValueId, mode: ValueId) !ValueId {
-    const path = try b.param(1);
-    const len = try b.param(2);
+/// Copy a validated path into a NUL-terminated stack buffer.
+pub fn copyCPath(b: *SsaBuilder, out: ValueId, path: ValueId, len: ValueId, abi: FileAbi) !ValueId {
     const zero = try b.constU64(0);
     const buf = try b.stackAlloc(4096, 8);
     const too_long = try b.createBlock();
@@ -30,12 +47,10 @@ pub fn openPath(b: *SsaBuilder, out: ValueId, access: ValueId, mode: ValueId) !V
     const init = try b.createBlock();
     const loop = try b.createBlock();
     const copy = try b.createBlock();
-    const open = try b.createBlock();
-    const failed = try b.createBlock();
-    const success = try b.createBlock();
+    const done = try b.createBlock();
     try b.branch(try b.cmp(.cmp_ult, len, try b.constU64(4096)), valid, too_long);
     try enter(b, too_long);
-    try ioErr(b, out, try b.constU64(63)); // ENAMETOOLONG
+    try ioErr(b, out, try b.constU64(if (abi == .linux_x86_64) 36 else 63)); // ENAMETOOLONG
     try enter(b, valid);
     const nul = try b.memchr(path, zero, len);
     try b.branch(try b.cmp(.cmp_ult, nul, len), invalid, init);
@@ -47,17 +62,26 @@ pub fn openPath(b: *SsaBuilder, out: ValueId, access: ValueId, mode: ValueId) !V
     b.switchToBlock(loop);
     const i = try b.readVar(0, loop);
     const dst = try b.gep(buf, i, 1);
-    try b.branch(try b.cmp(.cmp_ult, i, len), copy, open);
+    try b.branch(try b.cmp(.cmp_ult, i, len), copy, done);
     try enter(b, copy);
     try b.store8(dst, try b.load8(try b.gep(path, i, 1), 0), 0);
     try b.writeVar(0, copy, try b.add(i, try b.constU64(1)));
     try b.jump(loop);
     try b.sealBlock(loop);
-    try enter(b, open);
+    try enter(b, done);
     try b.store8(dst, zero, 0);
-    // Darwin O_CLOEXEC keeps owned descriptors out of unrelated children.
-    const flags = try b.bitOr(access, try b.constU64(0x1000000));
-    const fd = try b.syscall(DARWIN_SYS_OPEN, &.{ buf, flags, mode });
+    return buf;
+}
+
+/// Leave the builder in the success block, with ownership of the descriptor.
+pub fn openPath(b: *SsaBuilder, out: ValueId, access: ValueId, mode: ValueId, abi: FileAbi) !ValueId {
+    const buf = try copyCPath(b, out, try b.param(1), try b.param(2), abi);
+    const failed = try b.createBlock();
+    const success = try b.createBlock();
+    const zero = try b.constU64(0);
+    const flags = try b.bitOr(access, try b.constU64(abi.flags().cloexec));
+    const nr: u32 = if (abi == .linux_x86_64) @backingInt(std.os.linux.syscalls.X64.open) else DARWIN_SYS_OPEN;
+    const fd = try b.syscall(nr, &.{ buf, flags, mode });
     try b.branch(try b.cmp(.cmp_lt, fd, zero), failed, success);
     try enter(b, failed);
     try ioErr(b, out, try b.sub(zero, fd));
@@ -112,12 +136,12 @@ pub fn emitPathSeparator(gpa: Allocator) !ssa.Function {
     return b.finish();
 }
 
-pub fn emitFileOpen(gpa: Allocator) !ssa.Function {
+pub fn emitFileOpen(gpa: Allocator, abi: FileAbi) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_file_open", &.{ .ptr, .ptr, .u64, .u64, .u64 }, .void);
     defer b.deinit();
     try enter(&b, try b.createBlock());
     const out = try b.param(0);
-    const fd = try openPath(&b, out, try b.param(3), try b.param(4));
+    const fd = try openPath(&b, out, try b.param(3), try b.param(4), abi);
     try b.store64(out, fd, 8);
     try finishIo(&b, out, null);
     return b.finish();
@@ -241,7 +265,7 @@ fn writeAll(gpa: Allocator, comptime owned: bool) !ssa.Function {
     const out = try b.param(0);
     const ptr = try b.param(if (owned) 3 else 2);
     const len = try b.param(if (owned) 4 else 3);
-    const fd = if (owned) try openPath(&b, out, try b.constU64(0x601), try b.constU64(0o644)) else try b.param(1);
+    const fd = if (owned) try openPath(&b, out, try b.constU64(0x601), try b.constU64(0o644), .darwin) else try b.param(1);
     const zero = try b.constU64(0);
     const init = try b.createBlock();
     const loop = try b.createBlock();

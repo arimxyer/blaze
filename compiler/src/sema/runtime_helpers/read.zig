@@ -18,7 +18,7 @@ pub fn emitFsRead(gpa: Allocator, vec_reserve_fn: FnId) !ssa.Function {
     defer b.deinit();
     try enter(&b, try b.createBlock());
     const out = try b.param(0);
-    const fd = try openPath(&b, out, try b.constU64(0), try b.constU64(0));
+    const fd = try openPath(&b, out, try b.constU64(0), try b.constU64(0), .darwin);
     const zero = try b.constU64(0);
     const page = try b.constU64(4096);
     const vec = try b.gep(out, try b.constU64(8), 1);

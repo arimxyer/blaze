@@ -1,4 +1,4 @@
-//! Demand-driven, zero-libc SSA runtime helpers for Darwin ARM64.
+//! Demand-driven, zero-libc SSA runtime helpers.
 
 pub const DARWIN_SYS_MMAP = @import("runtime_helpers/common.zig").DARWIN_SYS_MMAP;
 pub const DARWIN_SYS_MUNMAP = @import("runtime_helpers/common.zig").DARWIN_SYS_MUNMAP;
@@ -33,6 +33,7 @@ pub const cloneFd = @import("runtime_helpers/io.zig").cloneFd;
 pub const emitFdIsTerminal = @import("runtime_helpers/io.zig").emitFdIsTerminal;
 pub const isPathSeparator = @import("runtime_helpers/io.zig").isPathSeparator;
 pub const emitPathSeparator = @import("runtime_helpers/io.zig").emitPathSeparator;
+pub const FileAbi = @import("runtime_helpers/io.zig").FileAbi;
 pub const emitFileOpen = @import("runtime_helpers/io.zig").emitFileOpen;
 pub const emitCapture = @import("runtime_helpers/io.zig").emitCapture;
 pub const emitFsRead = @import("runtime_helpers/read.zig").emitFsRead;

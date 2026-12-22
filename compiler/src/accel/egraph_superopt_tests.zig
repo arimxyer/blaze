@@ -9,13 +9,15 @@ const O = e.Op;
 const all = std.math.maxInt(u64);
 const now = @import("platform.zig").now;
 
-fn diff(d: *D, code: []const u8, n: usize) !void {
+const apple_jit = @import("platform.zig").apple_jit;
+
+fn diff(d: *D, best: *const D, code: []const u8, n: usize) !void {
     const b = try e.emitArm64(a, d);
     defer a.free(b);
-    const slow = try e.JitFn.load(b);
-    defer slow.deinit();
-    const fast = try e.JitFn.load(code);
-    defer fast.deinit();
+    const slow = if (apple_jit) try e.JitFn.load(b) else null;
+    defer if (slow) |jit| jit.deinit();
+    const fast = if (apple_jit) try e.JitFn.load(code) else null;
+    defer if (fast) |jit| jit.deinit();
     const edges = [_]u64{ 0, 1, all, 1 << 63, (1 << 63) - 1 };
     var s: u64 = 0xdeadbeef;
     for (0..n + 25) |i| {
@@ -27,8 +29,9 @@ fn diff(d: *D, code: []const u8, n: usize) !void {
             x.* = if (i < 25) edges[if (j % 2 == 0) i % 5 else i / 5] else s;
         }
         const ref = e.evalReference(d, v);
-        try eq(ref, slow.call(v[0], v[1], v[2], v[3]));
-        try eq(ref, fast.call(v[0], v[1], v[2], v[3]));
+        try eq(ref, e.evalReference(best, v));
+        if (slow) |jit| try eq(ref, jit.call(v[0], v[1], v[2], v[3]));
+        if (fast) |jit| try eq(ref, jit.call(v[0], v[1], v[2], v[3]));
     }
 }
 fn has(b: []const u8, m: u32, w: u32) !void {
@@ -55,7 +58,7 @@ fn check(d: *D, root: u32, want: O) !void {
     if (want == .msub) try has(b, 0xffe08000, 0x9b008000);
     if (want == .rotl or want == .ror) try has(b, 0xffe0fc00, 0x93c00000 | (51 << 10));
     if (want == .add_lsl or want == .sub_lsl) try has(b, 0xffe00000, if (want == .add_lsl) 0x8b000000 else 0xcb000000);
-    try diff(d, b, 128);
+    try diff(d, &r.best, b, 128);
 }
 test "carry decompositions, partitions, rotate both orders" {
     var d = D.init(a);
@@ -152,7 +155,8 @@ test "compound saturation and live dependency chain" {
     try has(r.arm64_bytes, 0xffe08000, 0x9b000000);
     try has(r.arm64_bytes, 0xffe0fc00, 0x93c00000 | (51 << 10));
     try has(r.arm64_bytes, 0xffe0fc00, 0x8b000000 | (3 << 10));
-    try diff(&d, r.arm64_bytes, 10000);
+    try diff(&d, &r.best, r.arm64_bytes, 10000);
+    if (!apple_jit) return error.SkipZigTest;
     const b = try e.emitArm64Loop(a, &d);
     defer a.free(b);
     const f = try e.emitArm64Loop(a, &r.best);
@@ -182,7 +186,7 @@ test "budget exhaustion and four-input variable shifts" {
         p = try d.add(op, p, k, 0);
         var r = try e.superoptimize(a, &d, .{ .max_iters = 2, .max_matches_per_iter = 3 });
         defer r.deinit();
-        try diff(&d, r.arm64_bytes, 256);
+        try diff(&d, &r.best, r.arm64_bytes, 256);
     }
 }
 fn flip(fd: c_int, offset: usize) !void {
@@ -255,7 +259,7 @@ test "reachable digest ignores dead nodes and sharing, spill pressure preserves 
     for (live) |node| p = try d.add(.sub, node, p, 0);
     var r = try e.superoptimize(a, &d, .{ .max_iters = 2 });
     defer r.deinit();
-    try diff(&d, r.arm64_bytes, 512);
+    try diff(&d, &r.best, r.arm64_bytes, 512);
 }
 test "deep shared recurrence has finite extraction cost" {
     var d = D.init(a);
@@ -269,5 +273,5 @@ test "deep shared recurrence has finite extraction cost" {
     }
     var r = try e.superoptimize(a, &d, .{});
     defer r.deinit();
-    try diff(&d, r.arm64_bytes, 256);
+    try diff(&d, &r.best, r.arm64_bytes, 256);
 }

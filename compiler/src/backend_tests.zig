@@ -1200,6 +1200,14 @@ test "MAP_JIT slot-relative signed vtable dispatch swaps indirect arguments" {
     try testing.expectEqual(@as(u64, 118), try arena.call2(dispatch, 1, 100));
 }
 
+fn loadTestEntryPoints(mod: *Module) !jit.JitArena {
+    if (!jit.test_supported) return error.SkipZigTest;
+    const backend = if (@import("builtin").cpu.arch == .x86_64) @import("codegen/x86_64.zig") else aarch64;
+    var code = try backend.compileModule(testing.allocator, mod, .native);
+    defer code.deinit(testing.allocator);
+    return jit.JitArena.load(testing.allocator, &code);
+}
+
 test "MAP_JIT callTest catches nested indirect panic and resumes normal calls" {
     const allocator = testing.allocator;
     var mod: Module = .{};
@@ -1224,12 +1232,38 @@ test "MAP_JIT callTest catches nested indirect panic and resumes normal calls" {
         try b.ret(arg);
         _ = try mod.addFunction(allocator, try b.finish());
     }
-    var arena = try loadTestModule(&mod);
+    try opt.validateModule(allocator, &mod);
+    _ = try opt.optimizeModule(allocator, &mod);
+    try opt.validateModule(allocator, &mod);
+    var arena = try loadTestEntryPoints(&mod);
     defer arena.deinit();
     try testing.expectEqual(jit.TestOutcome{ .panicked = 42 }, try arena.callTest(1));
     try testing.expectEqual(@as(jit.TestOutcome, .passed), try arena.callTest(3));
     try testing.expectEqual(jit.TestOutcome{ .panicked = 101 }, try arena.callTest(2));
     try testing.expectEqual(@as(jit.TestOutcome, .passed), try arena.callTest(3));
+}
+
+test "native JIT links referenced externs only and reports the missing symbol" {
+    if (!jit.test_supported) return error.SkipZigTest;
+    const a = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    const missing = try mod.internExternSym(a, "blaze_nonexistent_external");
+    var b = try testBuilder("absolute", &.{.u64});
+    defer b.deinit();
+    const abs = try b.externAddr(try mod.internExternSym(a, "labs"));
+    try b.ret(try b.callIndirect(abs, .u64, &.{try b.param(0)}));
+    const id = try mod.addFunction(a, try b.finish());
+    const backend = if (@import("builtin").cpu.arch == .x86_64) @import("codegen/x86_64.zig") else aarch64;
+    var code = try backend.compileModule(a, &mod, .native);
+    defer code.deinit(a);
+    var links = jit.JitArena.NativeLinks{};
+    var arena = try links.load(a, &code);
+    defer arena.deinit();
+    try testing.expectEqual(42, try arena.call1(id, @bitCast(@as(i64, -42))));
+    code.extern_patches.items[0].sym_id = missing;
+    try testing.expectError(error.UnresolvedExternSymbol, links.load(a, &code));
+    try testing.expectEqualStrings("blaze_nonexistent_external", links.missing.?);
 }
 
 test "libSystem sysconf and getpid via MAP_JIT and signed Mach-O" {
@@ -1288,9 +1322,7 @@ test "MAP_JIT watchdog interrupts a self-loop and resumes normal calls" {
     defer ok.deinit();
     try ok.ret(try ok.constU64(42));
     const ok_fn = try mod.addFunction(allocator, try ok.finish());
-    var compiled = try aarch64.compileModule(allocator, &mod, .native);
-    defer compiled.deinit(allocator);
-    var arena = try jit.JitArena.load(allocator, &compiled);
+    var arena = try loadTestEntryPoints(&mod);
     defer arena.deinit();
 
     const start = std.Io.Clock.awake.now(testing.io);

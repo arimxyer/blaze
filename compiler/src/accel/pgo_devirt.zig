@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const now = @import("platform.zig").now;
 
 pub const VTableFn = *const fn (acc: u64, state: u64) callconv(.c) u64;
@@ -36,6 +35,8 @@ const kernels = @typeInfo(InlineKernel).@"enum".field_names.len;
 /// One publisher. Dispatchers acquire immutable code and use LSE counters.
 /// Quiesce callers before reading final counts or destroying the engine.
 pub const DevirtEngine = struct {
+    pub const supported = @import("platform.zig").apple_jit;
+
     allocator: std.mem.Allocator,
     config: Config,
     slot_table: [*]usize,
@@ -46,7 +47,7 @@ pub const DevirtEngine = struct {
     registered: [kernels]usize = @splat(0),
 
     pub fn init(a: std.mem.Allocator, count: usize, config: Config) !*DevirtEngine {
-        if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.UnsupportedTarget;
+        if (!supported) return error.UnsupportedTarget;
         // Two blocks per site plus interned kernels fit within 33 MiB.
         if (count == 0 or count > 65536) return error.InvalidSlotCount;
         const self = try a.create(DevirtEngine);
@@ -88,6 +89,7 @@ pub const DevirtEngine = struct {
     }
 
     pub fn call(self: *const DevirtEngine, id: u32, obj: *const DynTraitObj, acc: u64, iters: u64) !u64 {
+        if (!supported) return error.UnsupportedTarget;
         if (id >= self.profiles.len) return error.InvalidSlot;
         const entry: DispatchLoopFn = @ptrFromInt(@atomicLoad(usize, &self.slot_table[id], .acquire));
         asm volatile ("isb" ::: .{ .memory = true });

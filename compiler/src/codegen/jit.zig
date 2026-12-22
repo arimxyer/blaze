@@ -5,6 +5,9 @@ const builtin = @import("builtin");
 const arm_host = builtin.cpu.arch == .aarch64 and (builtin.os.tag.isDarwin() or builtin.os.tag == .linux);
 const x86_host = builtin.cpu.arch == .x86_64 and (builtin.os.tag.isDarwin() or builtin.os.tag == .linux or builtin.os.tag == .windows);
 const supported = arm_host or x86_host;
+const x86_linux = builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux;
+/// Hosts that can run tests with panic and timeout recovery.
+pub const test_supported = arm_host or x86_linux;
 const darwin_jit = arm_host and builtin.os.tag.isDarwin();
 const X86Module = @import("x86_64.zig").CompiledModule;
 const Allocator = std.mem.Allocator;
@@ -18,7 +21,9 @@ pub const TestOutcome = union(enum) { passed, panicked: u64, timed_out: u64 };
 pub const TestJmpBuf = extern struct { regs: [21]u64 = @splat(0) };
 threadlocal var active_test_jmp: ?*TestJmpBuf = null;
 
-// Defined in top-level AArch64 assembly and declared `extern "c"` so LLVM
+// Each host layout fits in `regs`. x86-64: rbx, rbp, r12..r15, caller rsp,
+// return address, then MXCSR and the x87 control word.
+// The AArch64 version is defined in top-level assembly and declared `extern "c"` so LLVM
 // in ReleaseFast can never inline, mis-schedule, or skip saving caller state
 // across the unwind boundary. Preserves all AAPCS64 callee-saved GPRs and
 // FP/SIMD registers (`x19..x30`, `sp`, `d8..d15`).
@@ -74,6 +79,66 @@ comptime {
     }
 }
 
+comptime {
+    if (x86_linux) {
+        @export(&x86TryCall, .{ .name = "blaze_test_try_call" });
+        @export(&x86LongJmp, .{ .name = "blaze_test_longjmp" });
+    }
+}
+
+// SysV: rdi = entry, rsi = buf, rdx = ready. The return address and caller rsp
+// are stored by value, so the jump stays valid after this frame is gone.
+// Entry has rsp % 16 == 8; two pushes plus 8 bytes realign it for both calls.
+fn x86TryCall() callconv(.naked) void {
+    asm volatile (
+        \\movq %%rbx, 0(%%rsi)
+        \\movq %%rbp, 8(%%rsi)
+        \\movq %%r12, 16(%%rsi)
+        \\movq %%r13, 24(%%rsi)
+        \\movq %%r14, 32(%%rsi)
+        \\movq %%r15, 40(%%rsi)
+        \\leaq 8(%%rsp), %%rax
+        \\movq %%rax, 48(%%rsi)
+        \\movq (%%rsp), %%rax
+        \\movq %%rax, 56(%%rsi)
+        \\stmxcsr 64(%%rsi)
+        \\fnstcw 68(%%rsi)
+        \\pushq %%rbx
+        \\pushq %%r12
+        \\subq $8, %%rsp
+        \\movq %%rdi, %%rbx
+        \\movq %%rsi, %%r12
+        \\testq %%rdx, %%rdx
+        \\jz 1f
+        \\callq *%%rdx
+        \\1:
+        \\callq *%%rbx
+        \\addq $8, %%rsp
+        \\popq %%r12
+        \\popq %%rbx
+        \\xorl %%eax, %%eax
+        \\retq
+    );
+}
+
+// SysV: rdi = buf, rsi = code. A signal handler starts with default FP control
+// state, so MXCSR and the x87 control word must be restored here.
+fn x86LongJmp() callconv(.naked) void {
+    asm volatile (
+        \\movq 0(%%rdi), %%rbx
+        \\movq 8(%%rdi), %%rbp
+        \\movq 16(%%rdi), %%r12
+        \\movq 24(%%rdi), %%r13
+        \\movq 32(%%rdi), %%r14
+        \\movq 40(%%rdi), %%r15
+        \\ldmxcsr 64(%%rdi)
+        \\fldcw 68(%%rdi)
+        \\movq 48(%%rdi), %%rsp
+        \\movq %%rsi, %%rax
+        \\jmpq *56(%%rdi)
+    );
+}
+
 extern "c" fn blaze_test_try_call(entry: usize, buf: *TestJmpBuf, ready: ?*const fn () callconv(.c) void) u64;
 extern "c" fn blaze_test_longjmp(buf: *TestJmpBuf, code: u64) noreturn;
 
@@ -104,7 +169,7 @@ fn unblockAlarm() callconv(.c) void {
 }
 
 pub fn blazeTestPanicUnwind(code: u64) callconv(.c) noreturn {
-    if (!arm_host) std.process.exit(101);
+    if (!test_supported) std.process.exit(101);
     const slot: *volatile ?*TestJmpBuf = &active_test_jmp;
     const buf = slot.* orelse std.process.exit(101);
     slot.* = null;
@@ -230,6 +295,7 @@ pub const JitError = X86.Error || error{
     TimerFailed,
     EmptyImage,
     UnresolvedExternSymbol,
+    NativeLibraryLoadFailed,
     FnOutOfBounds,
     OutOfMemory,
 } || std.posix.MMapError || std.process.ProtectMemoryError;
@@ -265,15 +331,54 @@ pub const JitArena = struct {
     }
 
     pub fn loadNamed(allocator: Allocator, compiled: anytype, module: ?*const ssa.Module) JitError!JitArena {
-        return loadReserved(allocator, compiled, module, null, &.{});
+        return loadReserved(allocator, compiled, module, null, &.{}, null);
     }
     /// Supply additional instruction-start relocations for external or writable data.
     /// Local references in ordinary backend images are already linked.
     pub fn loadX86(allocator: Allocator, compiled: *const X86Module, patches: []const X86.Patch) JitError!JitArena {
-        return loadReserved(allocator, compiled, current_module, null, patches);
+        return loadReserved(allocator, compiled, current_module, null, patches, null);
     }
 
-    fn lookup(allocator: Allocator, sym: []const u8) JitError!usize {
+    /// Local handles stay live until the caller has destroyed the arena.
+    /// Do not pool these across edits. Even an unchanged path can acquire
+    /// different dependencies, and each run owns its constructors and teardown.
+    pub const NativeLinks = struct {
+        pub const Library = struct {
+            path: [:0]const u8,
+            handle: ?*anyopaque = null,
+        };
+
+        libraries: []Library = &.{},
+        opened: usize = 0,
+        missing: ?[]const u8 = null,
+
+        pub fn openNext(self: *NativeLinks) JitError!*anyopaque {
+            if (comptime !test_supported) return error.UnsupportedPlatform;
+            const lib = &self.libraries[self.opened];
+            const mode: std.c.RTLD = if (builtin.os.tag.isDarwin()) .{ .NOW = true, .LOCAL = true } else .{ .NOW = true };
+            const handle = std.c.dlopen(lib.path.ptr, mode) orelse return error.NativeLibraryLoadFailed;
+            lib.handle = handle;
+            self.opened += 1;
+            return handle;
+        }
+
+        pub fn close(self: *NativeLinks) void {
+            if (comptime !test_supported) return;
+            while (self.opened != 0) {
+                self.opened -= 1;
+                const lib = &self.libraries[self.opened];
+                if (std.c.dlclose(lib.handle.?) != 0) std.log.err("cannot close native library '{s}'", .{lib.path});
+                lib.handle = null;
+            }
+        }
+
+        pub fn load(self: *NativeLinks, allocator: Allocator, compiled: anytype) JitError!JitArena {
+            self.missing = null;
+            return loadReserved(allocator, compiled, current_module, null, &.{}, self);
+        }
+    };
+
+    fn lookup(allocator: Allocator, sym: []const u8, links: ?*NativeLinks) JitError!usize {
         const is_darwin = comptime builtin.os.tag.isDarwin();
         const rtld_default: ?*anyopaque = if (is_darwin) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
         var name: []const u8 = sym;
@@ -282,11 +387,29 @@ pub const JitArena = struct {
             if (is_darwin and std.mem.startsWith(u8, name, "_")) name = name[1..];
         }
         if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.UnresolvedExternSymbol;
-        const c_name = try allocator.dupeSentinel(u8, name, 0);
-        defer allocator.free(c_name);
-        return @intFromPtr(dlsym(rtld_default, c_name.ptr) orelse return error.UnresolvedExternSymbol);
+        // dlsym borrows the spelling only for the call. Keep ordinary names
+        // off the heap without imposing a length limit on mangled symbols.
+        var buffer: [256]u8 = undefined;
+        var scratch: std.heap.BufferFirstAllocator = .init(&buffer, allocator);
+        const c_name = try scratch.allocator().dupeSentinel(u8, name, 0);
+        defer scratch.allocator().free(c_name);
+        if (links) |libs| {
+            for (libs.libraries[0..libs.opened]) |lib| {
+                if (dlsym(lib.handle.?, c_name.ptr)) |addr| return @intFromPtr(addr);
+            }
+        }
+        if (dlsym(rtld_default, c_name.ptr)) |addr| return @intFromPtr(addr);
+        if (links) |libs| {
+            // A manifest's links key is a hint, not an instruction to run a
+            // library constructor when the guest uses only host symbols.
+            while (libs.opened < libs.libraries.len) {
+                if (dlsym(try libs.openNext(), c_name.ptr)) |addr| return @intFromPtr(addr);
+            }
+            libs.missing = name;
+        }
+        return error.UnresolvedExternSymbol;
     }
-    fn loadReserved(allocator: Allocator, compiled: anytype, module: ?*const ssa.Module, lazy: ?*Lazy, patches: []const X86.Patch) JitError!JitArena {
+    fn loadReserved(allocator: Allocator, compiled: anytype, module: ?*const ssa.Module, lazy: ?*Lazy, patches: []const X86.Patch, links: ?*NativeLinks) JitError!JitArena {
         const x86 = @TypeOf(compiled.*) == X86Module;
         if (x86 and !x86_host or !x86 and !arm_host) return error.UnsupportedPlatform;
         const code_len: usize = if (x86) compiled.code_len else @as(usize, compiled.code_words) * 4;
@@ -295,7 +418,12 @@ pub const JitArena = struct {
         if (code_len > raw_bytes.len) return error.FnOutOfBounds;
 
         const page_size: usize = std.heap.pageSize();
-        const mapped_len = std.mem.alignForward(usize, if (lazy != null) Lazy.capacity else raw_bytes.len, page_size);
+        // Shared libraries need not be within rel32 range of the x86 image.
+        // Keep the resolved pointers beside its rodata, under the same RX seal.
+        const names = compiled.extern_syms.items;
+        const table_offset = std.mem.alignForward(usize, raw_bytes.len, @alignOf(usize));
+        const image_len = if (x86) table_offset + names.len * @sizeOf(usize) else raw_bytes.len;
+        const mapped_len = std.mem.alignForward(usize, if (lazy != null) Lazy.capacity else image_len, page_size);
 
         const mem: []align(std.heap.page_size_min) u8 = if (darwin_jit)
             try std.posix.mmap(null, mapped_len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0)
@@ -310,18 +438,23 @@ pub const JitArena = struct {
         if (!x86 and @hasField(CompiledModule, "globals_size")) {
             size = @max(size, @as(usize, compiled.globals_size));
         }
-        const gp_list: []const @import("common.zig").GlobalPatch = if (x86) &.{} else compiled.global_patches.items;
-        const ep_list: []const @import("common.zig").ExternPatch = if (x86) &.{} else compiled.extern_patches.items;
-        const names: []const []u8 = if (x86) &.{} else compiled.extern_syms.items;
+        if (x86) size = @max(size, compiled.globals.len);
+        const gp_list = compiled.global_patches.items;
+        const ep_list = compiled.extern_patches.items;
         for (ep_list) |ep| {
-            if ((@as(usize, ep.word_idx) + 4) * 4 > raw_bytes.len or ep.sym_id >= names.len) return error.FnOutOfBounds;
+            if (ep.sym_id >= names.len) return error.FnOutOfBounds;
+            if (x86) {
+                if (ep.word_idx < 3 or @as(usize, ep.word_idx) + 4 > code_len) return error.FnOutOfBounds;
+            } else if ((@as(usize, ep.word_idx) + 4) * 4 > raw_bytes.len) return error.FnOutOfBounds;
         }
         for (patches) |p| switch (p.target) {
             .global => |i| size = @max(size, @as(usize, i) + 64),
             .image, .external => {},
         };
         for (gp_list) |gp| {
-            if ((@as(usize, gp.word_idx) + 4) * 4 > raw_bytes.len) return error.FnOutOfBounds;
+            if (x86) {
+                if (gp.word_idx < 3 or @as(usize, gp.word_idx) + 4 > code_len) return error.FnOutOfBounds;
+            } else if ((@as(usize, gp.word_idx) + 4) * 4 > raw_bytes.len) return error.FnOutOfBounds;
             const needed = std.math.add(usize, gp.offset, 64) catch return error.OutOfMemory;
             size = @max(size, needed);
         }
@@ -329,25 +462,46 @@ pub const JitArena = struct {
         const globals = try allocator.alloc(u8, size);
         errdefer allocator.free(globals);
         @memset(globals, 0);
+        if (x86) @memcpy(globals[0..compiled.globals.len], compiled.globals);
 
         // Resolve before disabling write protection so lookup failures never leave JIT pages writable.
-        const addresses = try allocator.alloc(usize, names.len);
-        defer if (lazy == null) allocator.free(addresses);
+        const addresses = if (x86)
+            std.mem.bytesAsSlice(usize, @as([]align(@alignOf(usize)) u8, @alignCast(mem[table_offset..image_len])))
+        else
+            try allocator.alloc(usize, names.len);
+        defer if (!x86 and lazy == null) allocator.free(addresses);
         errdefer if (lazy != null) allocator.free(addresses);
-        if (!x86) for (names, addresses) |sym, *address| {
-            address.* = try lookup(allocator, sym);
-        };
+        if (lazy != null) {
+            for (names, addresses) |sym, *address| address.* = try lookup(allocator, sym, links);
+        } else {
+            @memset(addresses, 0);
+            for (ep_list) |ep| {
+                const addr = &addresses[ep.sym_id];
+                if (addr.* == 0) addr.* = try lookup(allocator, names[ep.sym_id], links);
+            }
+        }
 
         {
             beginWrite();
             defer endWrite(mem[0..raw_bytes.len]);
             @memcpy(mem[0..raw_bytes.len], raw_bytes);
-            if (x86) try X86.apply(mem[0..raw_bytes.len], code_len, globals, patches);
-            for (gp_list) |gp| {
-                Arm.patchAddress(mem, gp.word_idx, gp.rd, @intFromPtr(globals.ptr) + gp.offset);
-            }
-            for (ep_list) |ep| {
-                Arm.patchAddress(mem, ep.word_idx, ep.rd, addresses[ep.sym_id]);
+            if (x86) {
+                // The backend records the displacement, three bytes past the LEA opcode prefix.
+                for (gp_list) |gp| {
+                    const out = mem[gp.word_idx - 3 .. code_len];
+                    try X86.patchAddress(out, @intFromPtr(out.ptr), @intFromPtr(globals.ptr) + gp.offset);
+                }
+                for (ep_list) |ep| {
+                    const out = mem[ep.word_idx - 3 .. code_len];
+                    // Replace LEA rel32 with MOV rel32 through the local pointer table.
+                    if (out[1] != 0x8d) return error.InvalidInstruction;
+                    out[1] = 0x8b;
+                    try X86.patchAddress(out, @intFromPtr(out.ptr), @intFromPtr(&addresses[ep.sym_id]));
+                }
+                try X86.apply(mem[0..raw_bytes.len], code_len, globals, patches);
+            } else {
+                for (gp_list) |gp| Arm.patchAddress(mem, gp.word_idx, gp.rd, @intFromPtr(globals.ptr) + gp.offset);
+                for (ep_list) |ep| Arm.patchAddress(mem, ep.word_idx, ep.rd, addresses[ep.sym_id]);
             }
         }
         if (!darwin_jit) {
@@ -396,7 +550,7 @@ pub const JitArena = struct {
     /// Timed calls require exclusive use of the process timer and SIGALRM
     /// blocked on all other threads.
     pub fn callTestWithTimeout(self: *const JitArena, fn_id: FnId, timeout_ms: u64) JitError!TestOutcome {
-        if (!arm_host) return error.UnsupportedPlatform;
+        if (!test_supported) return error.UnsupportedPlatform;
         var guard = self.installCrashBacktrace();
         defer guard.deinit();
         const entry = try self.getFn(*const fn () callconv(.c) void, fn_id);
@@ -603,12 +757,12 @@ pub const Lazy = struct {
         if (names.len > self.externs.len) {
             const old = self.externs.len;
             self.externs = try self.allocator.realloc(self.externs, names.len);
-            for (names[old..], self.externs[old..]) |name, *addr| addr.* = try JitArena.lookup(self.allocator, name);
+            for (names[old..], self.externs[old..]) |name, *addr| addr.* = try JitArena.lookup(self.allocator, name, null);
         }
     }
 
     pub fn load(self: *Lazy, a: Allocator, image: *const CompiledModule) !JitArena {
-        return JitArena.loadReserved(a, image, null, self, &.{});
+        return JitArena.loadReserved(a, image, null, self, &.{}, null);
     }
 
     fn patch(self: *Lazy, site: usize, target: usize, link: bool) void {
@@ -679,3 +833,17 @@ pub const Lazy = struct {
         @atomicStore(usize, &slot.target, @intFromPtr(dest.ptr), .release);
     }
 };
+
+test "native JIT resolves host names before hints and preserves long missing names" {
+    if (!test_supported) return error.SkipZigTest;
+    const t = std.testing;
+    var hints = [_]JitArena.NativeLinks.Library{.{ .path = "./missing-native-library" }};
+    var links = JitArena.NativeLinks{ .libraries = &hints };
+    defer links.close();
+    _ = try JitArena.lookup(t.allocator, "getpid", &links);
+    try t.expectEqual(0, links.opened);
+    var empty: JitArena.NativeLinks = .{};
+    const long: [512]u8 = @splat('z');
+    try t.expectError(error.UnresolvedExternSymbol, JitArena.lookup(t.allocator, &long, &empty));
+    try t.expectEqualStrings(&long, empty.missing.?);
+}

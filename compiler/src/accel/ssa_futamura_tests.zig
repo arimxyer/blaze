@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const apple_jit = @import("platform.zig").apple_jit;
 const g = @import("ssa_graph_store.zig");
 const r = @import("../codegen/futamura_runtime.zig");
 const io = std.testing.io;
@@ -71,6 +72,7 @@ test "compact footprint, mapped content identity and single-bit corruption" {
 }
 
 test "live edits preserve original SSA through folding, identities, DCE and slot reuse" {
+    if (!apple_jit) return error.SkipZigTest;
     var b = g.GraphBuilder.init(alloc);
     defer b.deinit();
     const code = [_]g.CompactInst{
@@ -149,6 +151,7 @@ fn compare(dfa: *const r.TableDfa, jit: *const r.FutamuraRegexJit, text: []const
 }
 
 test "unanchored regex specialization, sparse and dense transitions, EOF and short tails" {
+    if (!apple_jit) return error.SkipZigTest;
     try equal(8, @sizeOf(r.Match));
     const more = [_][]const u8{
         "a|ab|abc",        "a(b|c)+d?", "[^0-9]+",         "a*",   ".*", "(ab)?c",
@@ -223,6 +226,7 @@ fn scan(engine: anytype, text: []const u8, out: []r.Match, count: usize) !u64 {
 }
 
 test "4 MiB Rust source, every offset and ReleaseFast specialization throughput" {
+    if (!apple_jit) return error.SkipZigTest;
     const text = try alloc.alloc(u8, 4 * 1024 * 1024);
     defer alloc.free(text);
     var offset: usize = 0;

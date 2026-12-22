@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const apple_jit = @import("platform.zig").apple_jit;
 const spec = @import("lazy_speculative.zig");
 const Jit = spec.LazySpeculativeJit;
 const Fn = spec.FnSpec;
@@ -8,6 +9,7 @@ const equal = std.testing.expectEqual;
 const expect = std.testing.expect;
 
 fn checkGraph(graph: []const Fn, depth: u64) !void {
+    if (!apple_jit) return error.SkipZigTest;
     const jit = try Jit.init(allocator, graph, .{});
     defer jit.deinit();
     try equal(0, jit.stats().compiled_total);
@@ -43,6 +45,7 @@ test "mutual recursion reuses two slots" {
 }
 
 test "both branch arms and missing edges" {
+    if (!apple_jit) return error.SkipZigTest;
     const graph = [_]Fn{
         .{ .kind = .branch, .work_iters = 11, .callees = &.{ 1, 2 } },
         .{ .add_const = 21 },
@@ -67,6 +70,7 @@ fn coldTree(graph: []Fn, ids: []u32, root: usize, ops: u16) void {
 }
 
 test "swap a live callee while the pool compiles the cold subtree" {
+    if (!apple_jit) return error.SkipZigTest;
     var graph: [2048]Fn = undefined;
     var ids: [graph.len]u32 = undefined;
     coldTree(&graph, &ids, 2, 8192);
@@ -91,6 +95,7 @@ test "swap a live callee while the pool compiles the cold subtree" {
 }
 
 test "hot-swap of an uncompiled slot publishes cleanly before first call" {
+    if (!apple_jit) return error.SkipZigTest;
     const graph = [_]Fn{
         .{ .callees = &.{1}, .add_const = 2 },
         .{ .add_const = 5 },
@@ -109,6 +114,7 @@ test "hot-swap of an uncompiled slot publishes cleanly before first call" {
 }
 
 test "demand races speculative traversal of a shared call graph" {
+    if (!apple_jit) return error.SkipZigTest;
     var graph: [513]Fn = undefined;
     var ids: [graph.len]u32 = undefined;
     coldTree(&graph, &ids, 0, 64);
@@ -174,6 +180,7 @@ fn benchmark(hot: usize, label: []const u8) !void {
 }
 
 test "3000 functions, short and sustained workloads" {
+    if (!apple_jit) return error.SkipZigTest;
     try benchmark(40, "rg --version");
     try benchmark(250, "rg search");
 }

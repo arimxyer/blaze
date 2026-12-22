@@ -611,6 +611,39 @@ fn publish(m: *ssa.Module) !JitArena {
     return JitArena.load(a, &image);
 }
 
+test "x86 live Linux runtime maps zeroed writable pages and releases them" {
+    if (comptime !live_x86 or @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const runtime = @import("../sema/runtime_helpers/common.zig");
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var map = try builder("map");
+    defer map.deinit();
+    const zero = try map.constU64(0);
+    try map.ret(try map.syscall(runtime.DARWIN_SYS_MMAP, &.{
+        zero,
+        try map.param(0),
+        try map.constU64(runtime.PROT_RW),
+        try map.constU64(runtime.MAP_PRIVATE_ANON),
+        try map.constU64(std.math.maxInt(u64)),
+        zero,
+    }));
+    const acquire = try m.addFunction(a, try map.finish());
+    var unmap = try builder("unmap");
+    defer unmap.deinit();
+    const size = 4096;
+    try unmap.ret(try unmap.syscall(runtime.DARWIN_SYS_MUNMAP, &.{ try unmap.param(0), try unmap.constU64(size) }));
+    const release = try m.addFunction(a, try unmap.finish());
+    var arena = try publish(&m);
+    defer arena.deinit();
+    const addr = try arena.call1(acquire, size);
+    try expect(@as(i64, @bitCast(addr)) > 0);
+    const page: *volatile [size]u8 = @ptrFromInt(addr);
+    try expect(page[size - 1] == 0);
+    page[size - 1] = 42;
+    try expect(page[size - 1] == 42);
+    try std.testing.expectEqual(@as(u64, 0), try arena.call1(release, addr));
+}
+
 test "x86 live SSE2 arithmetic comparisons sqrt and integer conversions" {
     if (comptime !live_x86) return error.SkipZigTest;
     var m: ssa.Module = .{};

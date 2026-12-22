@@ -229,9 +229,11 @@ const fast_run_fixes = [_]FixBox{
 
 const inc_test_fixes = [_]FixBox{.{
     .title = "Enable incremental test execution",
-    .summary = "Hashes each test's transitive SSA call graph and capability mask; unchanged passing tests skip codegen and execution.",
+    .summary = "Linux x86-64 reuses compiled test modules. After a body edit, Blaze can reuse resolved names, type layouts, signatures, checks and lowered code. Import and declaration changes trigger fresh analysis. Failures and tests with external inputs still run.",
     .options = &.{
         .{ .title = "Run tests with incremental cache", .command = "blaze test --inc ." },
+        .{ .title = "Show function reuse and execution counts", .command = "blaze test --inc --stats ." },
+        .{ .title = "Keep a Linux x86-64 session open and rerun on file changes", .command = "blaze test --watch --stats ." },
         .{ .title = "Emit machine-readable JSON results", .command = "blaze test --inc --format=json ." },
         .{ .title = "Force a clean uncached run", .command = "blaze test --no-cache ." },
     },
@@ -276,10 +278,10 @@ pub fn explainReport(topic: []const u8) ?Report {
                 .command = "explain",
                 .subject = "inc-test",
                 .status = .hint,
-                .summary = "Re-run only tests affected by edited functions or capability inputs",
+                .summary = "Rerun changed tests, previous failures and tests with external inputs",
             },
             .metrics = &.{
-                .{ .label = "Warm Replay", .value = "sub-ms", .tone = .ok, .detail = "cached passing tests skipped" },
+                .{ .label = "Hosts", .value = "Linux x86-64, macOS arm64", .tone = .info },
                 .{ .label = "Cache", .value = "inc_exec.bxec", .tone = .info },
             },
             .fixes = &inc_test_fixes,

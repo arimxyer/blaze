@@ -1,5 +1,6 @@
 const std = @import("std");
 const fast = @import("builtin").mode == .fast;
+const apple_jit = @import("platform.zig").apple_jit;
 const p = @import("zero_abi_ipra.zig");
 const g = @import("nop_patch_guards.zig");
 const expect = std.testing.expect;
@@ -45,6 +46,7 @@ test "shared descendant, exact masks, live conflicts and cycles" {
 
 const arena = p.ArenaState{ .f = .{ 3, 11, 17, 29, 37, 41, 53, 67 } };
 test "register returns agree with indirect returns and wrapping reference" {
+    if (!apple_jit) return error.SkipZigTest;
     var jit = try p.Jit.init();
     defer jit.deinit();
     for ([_]p.ArenaState{ arena, .{ .f = .{ 0, ~@as(u64, 0), 2, 0, 5, 6, 7, 8 } } }) |a| {
@@ -59,6 +61,7 @@ test "register returns agree with indirect returns and wrapping reference" {
 }
 
 test "IPRA loop cost" {
+    if (!apple_jit) return error.SkipZigTest;
     var jit = try p.Jit.init();
     defer jit.deinit();
     const a = jit.stats(.standard);
@@ -97,12 +100,16 @@ fn check(r: g.Result, n: u64, d: u64) !void {
 fn word(pc: usize) u32 {
     return @atomicLoad(u32, @as(*const u32, @ptrFromInt(pc)), .acquire);
 }
-test "branch displacement boundaries and independent live sites" {
+test "branch displacement boundaries" {
     try eq(0x16000000, try g.encodeB(1 << 27, 0));
     try eq(0x15ffffff, try g.encodeB(0, (1 << 27) - 4));
     try fails(error.OutOfRange, g.encodeB(0, 1 << 27));
     try fails(error.OutOfRange, g.encodeB((1 << 27) + 4, 0));
     try fails(error.Unaligned, g.encodeB(0, 2));
+}
+
+test "independent live sites" {
+    if (!apple_jit) return error.SkipZigTest;
     var guards = try g.Guards.init();
     defer guards.deinit();
     try fails(error.InvalidSite, guards.tripGuard(999));
@@ -134,6 +141,7 @@ test "branch displacement boundaries and independent live sites" {
 }
 
 test "warm patch latency" {
+    if (!apple_jit) return error.SkipZigTest;
     var guards = try g.Guards.init();
     defer guards.deinit();
     var t: [501]u64 = undefined;
@@ -182,6 +190,7 @@ const Worker = struct {
     }
 };
 test "RX worker checks mixed iterations and both transitions" {
+    if (!apple_jit) return error.SkipZigTest;
     var guards = try g.Guards.init();
     defer guards.deinit();
     var w = Worker{ .guards = &guards };
@@ -199,6 +208,7 @@ test "RX worker checks mixed iterations and both transitions" {
     }
 }
 test "live dispatch loop costs" {
+    if (!apple_jit) return error.SkipZigTest;
     var guards = try g.Guards.init();
     defer guards.deinit();
     const n = if (fast) 50_000_000 else 1_000_000;

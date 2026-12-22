@@ -39,6 +39,7 @@ pub const PackageInfo = struct {
     rust_version: ?[]const u8 = null,
     rust_version_workspace: bool = false,
     build: ?[]const u8 = null,
+    links: ?[]const u8 = null,
     license: ?[]const u8 = null,
     description: ?[]const u8 = null,
 };
@@ -243,7 +244,7 @@ const table_headers = std.StaticStringMap(enum { package, features, lib, workspa
     .{ "workspace.package", .workspace_package },
 });
 
-const package_keys = std.StaticStringMap(enum { name, version, version_workspace, edition, edition_workspace, rust_version, rust_version_workspace, build, license, description }).initComptime(.{
+const package_keys = std.StaticStringMap(enum { name, version, version_workspace, edition, edition_workspace, rust_version, rust_version_workspace, build, links, license, description }).initComptime(.{
     .{ "name", .name },
     .{ "version", .version },
     .{ "version.workspace", .version_workspace },
@@ -252,6 +253,7 @@ const package_keys = std.StaticStringMap(enum { name, version, version_workspace
     .{ "rust-version", .rust_version },
     .{ "rust-version.workspace", .rust_version_workspace },
     .{ "build", .build },
+    .{ "links", .links },
     .{ "license", .license },
     .{ "description", .description },
 });
@@ -445,6 +447,7 @@ fn parseDocument(gpa: Allocator, src: []const u8, config: ?*CargoConfig) ParseEr
                     .rust_version => m.package.rust_version = try cur.readStringValue(gpa),
                     .rust_version_workspace => m.package.rust_version_workspace = cur.readBoolValue(),
                     .build => m.package.build = try cur.readStringValue(gpa),
+                    .links => m.package.links = try cur.readStringValue(gpa),
                     .license => m.package.license = try cur.readStringValue(gpa),
                     .description => m.package.description = try cur.readStringValue(gpa),
                 } else {

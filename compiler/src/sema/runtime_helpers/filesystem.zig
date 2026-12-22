@@ -1,3 +1,7 @@
+const std = @import("common.zig").std;
+const linux = std.os.linux;
+const FileAbi = @import("io.zig").FileAbi;
+const copyCPath = @import("io.zig").copyCPath;
 const typeck = @import("common.zig").typeck;
 const Allocator = @import("common.zig").Allocator;
 const ssa = @import("common.zig").ssa;
@@ -15,49 +19,13 @@ const enter = @import("common.zig").enter;
 const ioErr = @import("io.zig").ioErr;
 const finishIo = @import("io.zig").finishIo;
 
-/// Helper: copies `(path, len)` into a NUL-terminated 4096B stack buffer, validating length and NUL bytes.
-fn copyCPath(b: *SsaBuilder, out: ValueId, path: ValueId, len: ValueId) !ValueId {
-    const zero = try b.constU64(0);
-    const buf = try b.stackAlloc(4096, 8);
-    const too_long = try b.createBlock();
-    const valid = try b.createBlock();
-    const invalid = try b.createBlock();
-    const init = try b.createBlock();
-    const loop = try b.createBlock();
-    const copy = try b.createBlock();
-    const done = try b.createBlock();
-    try b.branch(try b.cmp(.cmp_ult, len, try b.constU64(4096)), valid, too_long);
-    try enter(b, too_long);
-    try ioErr(b, out, try b.constU64(63)); // ENAMETOOLONG
-    try enter(b, valid);
-    const nul = try b.memchr(path, zero, len);
-    try b.branch(try b.cmp(.cmp_ult, nul, len), invalid, init);
-    try enter(b, invalid);
-    try ioErr(b, out, try b.constU64(22)); // EINVAL
-    try enter(b, init);
-    try b.writeVar(0, init, zero);
-    try b.jump(loop);
-    b.switchToBlock(loop);
-    const i = try b.readVar(0, loop);
-    const dst = try b.gep(buf, i, 1);
-    try b.branch(try b.cmp(.cmp_ult, i, len), copy, done);
-    try enter(b, copy);
-    try b.store8(dst, try b.load8(try b.gep(path, i, 1), 0), 0);
-    try b.writeVar(0, copy, try b.add(i, try b.constU64(1)));
-    try b.jump(loop);
-    try b.sealBlock(loop);
-    try enter(b, done);
-    try b.store8(dst, zero, 0);
-    return buf;
-}
-
 /// Byte offsets within Metadata, after mode and size.
 pub const MetadataTime = enum(u32) { accessed = 16, modified = 32, created = 48 };
 
 const MetadataField = typeck.MetadataField;
 pub const MetadataSource = enum { path, link, fd };
 
-pub fn emitFsMetadata(gpa: Allocator, comptime source: MetadataSource) !ssa.Function {
+pub fn emitFsMetadata(gpa: Allocator, comptime source: MetadataSource, abi: FileAbi) !ssa.Function {
     var b = try switch (source) {
         .fd => SsaBuilder.init(gpa, "__blaze_file_metadata", &.{ .ptr, .u64 }, .void),
         .path, .link => SsaBuilder.init(gpa, if (source == .path) "__blaze_fs_metadata" else "__blaze_fs_symlink_metadata", &.{ .ptr, .ptr, .u64 }, .void),
@@ -67,23 +35,85 @@ pub fn emitFsMetadata(gpa: Allocator, comptime source: MetadataSource) !ssa.Func
     const out = try b.param(0);
     const input = try b.param(1);
     const zero = try b.constU64(0);
-    const arg = if (source == .fd) input else try copyCPath(&b, out, input, try b.param(2));
-    const stat = try b.stackAlloc(144, 8);
-    const rc = try b.syscall(switch (source) {
-        .path => DARWIN_SYS_STAT64,
-        .link => DARWIN_SYS_LSTAT64,
-        .fd => DARWIN_SYS_FSTAT64,
-    }, &.{ arg, stat });
+    const arg = if (source == .fd) input else try copyCPath(&b, out, input, try b.param(2), abi);
+    const stat = try b.stackAlloc(if (abi == .linux_x86_64) @sizeOf(linux.Statx) else 144, 8);
+    const rc = switch (abi) {
+        .linux_x86_64 => try statx(&b, source, arg, stat),
+        .darwin => try b.syscall(switch (source) {
+            .path => DARWIN_SYS_STAT64,
+            .link => DARWIN_SYS_LSTAT64,
+            .fd => DARWIN_SYS_FSTAT64,
+        }, &.{ arg, stat }),
+    };
     const fail = try b.createBlock();
     const ok = try b.createBlock();
     try b.branch(try b.cmp(.cmp_lt, rc, zero), fail, ok);
     try enter(&b, fail);
     try ioErr(&b, out, try b.sub(zero, rc));
     try enter(&b, ok);
+    try b.store64(out, zero, 0);
+    switch (abi) {
+        .linux_x86_64 => try storeStatx(&b, out, stat),
+        .darwin => try storeDarwinStat(&b, out, stat),
+    }
+    try b.ret(null);
+    return b.finish();
+}
+
+fn statx(b: *SsaBuilder, comptime source: MetadataSource, arg: ValueId, stat: ValueId) !ValueId {
+    // AT_EMPTY_PATH uses the descriptor itself, including for an unlinked file.
+    const dir = if (source == .fd) arg else try b.constU64(@bitCast(@as(i64, linux.AT.FDCWD)));
+    const path = if (source == .fd) blk: {
+        const empty = try b.stackAlloc(1, 1);
+        try b.store8(empty, try b.constU64(0), 0);
+        break :blk empty;
+    } else arg;
+    const flags = try b.constU64(switch (source) {
+        .path => 0,
+        .link => linux.AT.SYMLINK_NOFOLLOW,
+        .fd => linux.AT.EMPTY_PATH,
+    });
+    var mask = linux.STATX.BASIC_STATS;
+    mask.BTIME = true;
+    return b.syscall(@backingInt(linux.syscalls.X64.statx), &.{ dir, path, flags, try b.constU64(@as(u32, @bitCast(mask))), stat });
+}
+
+fn storeStatx(b: *SsaBuilder, out: ValueId, stat: ValueId) !void {
+    const mode = try b.bitAnd(try b.load32(stat, @offsetOf(linux.Statx, "mode")), try b.constU64(0xffff));
+    try b.store64(out, mode, 8 + @backingInt(MetadataField.mode));
+    inline for ([_]MetadataField{ .size, .ino, .blocks, .ctime }) |field|
+        try b.store64(out, try b.load64(stat, @offsetOf(linux.Statx, @tagName(field))), 8 + @backingInt(field));
+    inline for ([_]MetadataField{ .nlink, .uid, .gid, .blksize }) |field|
+        try b.store64(out, try b.load32(stat, @offsetOf(linux.Statx, @tagName(field))), 8 + @backingInt(field));
+    // Linux dev_t interleaves the 12-bit major and the low 8 bits of the minor.
+    inline for ([_]MetadataField{ .dev, .rdev }) |field| {
+        const major = try b.load32(stat, @offsetOf(linux.Statx, @tagName(field) ++ "_major"));
+        const minor = try b.load32(stat, @offsetOf(linux.Statx, @tagName(field) ++ "_minor"));
+        const lo = try b.bitAnd(minor, try b.constU64(0xff));
+        const hi = try b.shl(try b.sub(minor, lo), try b.constU64(12));
+        const dev = try b.bitOr(try b.shl(major, try b.constU64(8)), try b.bitOr(lo, hi));
+        try b.store64(out, dev, 8 + @backingInt(field));
+    }
+    inline for (.{ MetadataTime.accessed, MetadataTime.modified, MetadataTime.created }, .{ "atime", "mtime", "btime" }) |field, name| {
+        const src = @offsetOf(linux.Statx, name);
+        const dst = 8 + @backingInt(field);
+        const ns = try b.load32(stat, src + @offsetOf(linux.statx_timestamp, "nsec"));
+        const nsec = if (field == .created) blk: {
+            // Reserve -1 ns for filesystems without STATX_BTIME.
+            const mask = try b.load32(stat, @offsetOf(linux.Statx, "mask"));
+            const birth = try b.bitAnd(mask, try b.constU64(@as(u32, @bitCast(linux.STATX{ .BTIME = true }))));
+            const missing = try b.cmp(.cmp_eq, birth, try b.constU64(0));
+            break :blk try b.select(.u64, missing, try b.constU64(std.math.maxInt(u64)), ns);
+        } else ns;
+        try b.store64(out, try b.load64(stat, src), dst);
+        try b.store64(out, nsec, dst + 8);
+    }
+}
+
+fn storeDarwinStat(b: *SsaBuilder, out: ValueId, stat: ValueId) !void {
     const mode_links = try b.load32(stat, 4);
     const mode = try b.bitAnd(mode_links, try b.constU64(0xFFFF));
     const size = try b.load64(stat, 96);
-    try b.store64(out, zero, 0);
     try b.store64(out, mode, 8);
     try b.store64(out, size, 16);
     // Darwin stat64 starts with signed dev_t, mode_t, nlink_t, then ino64_t.
@@ -107,8 +137,6 @@ pub fn emitFsMetadata(gpa: Allocator, comptime source: MetadataSource) !ssa.Func
         try b.store64(out, try b.load64(stat, src), dst);
         try b.store64(out, try b.load64(stat, src + 8), dst + 8);
     }
-    try b.ret(null);
-    return b.finish();
 }
 
 /// Resolve through the Darwin vnode, then copy its absolute path into an owned PathBuf.
@@ -118,7 +146,7 @@ pub fn emitFsCanonicalize(gpa: Allocator, extend: FnId) !ssa.Function {
     try enter(&b, try b.createBlock());
     const out = try b.param(0);
     const zero = try b.constU64(0);
-    const cpath = try copyCPath(&b, out, try b.param(1), try b.param(2));
+    const cpath = try copyCPath(&b, out, try b.param(1), try b.param(2), .darwin);
     // O_EVTONLY avoids opening the object for data reads.
     const fd = try b.syscall(DARWIN_SYS_OPEN, &.{ cpath, try b.constU64(0x8000), zero });
     const failed = try b.createBlock();
@@ -165,7 +193,7 @@ pub fn emitFsReadDir(gpa: Allocator, vec_reserve_elem_fn: FnId, vec_reserve_fn: 
     const dir_len = try b.param(2);
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
-    const cpath = try copyCPath(&b, out, dir_ptr, dir_len);
+    const cpath = try copyCPath(&b, out, dir_ptr, dir_len, .darwin);
 
     // O_RDONLY | O_DIRECTORY = 0x100000 on Darwin.
     const fd = try b.syscall(DARWIN_SYS_OPEN, &.{ cpath, try b.constU64(0x100000), zero });
